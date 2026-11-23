@@ -472,6 +472,35 @@ def test_ollama_fallback_rejects_unusable_output(monkeypatch):
     res = gemini._ollama_fallback("XIC.TO", "prompt", {"ai": {"ollama_model": "m"}}, "t", ["429 quota"])
     assert res and not res.ok
     assert "no usable verdict" in res.summary
+    assert "retry reply" in res.full_text
+
+
+def test_ollama_fallback_retries_with_strict_prompt(monkeypatch):
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ollama")
+    monkeypatch.setattr(gemini.shutil, "which", lambda c: "/bin/ollama")
+    monkeypatch.setattr(gemini, "fetch_live_snapshot", lambda s: ("LIVE DATA", ""))
+    replies = iter([
+        subprocess.CompletedProcess(["ollama"], 0, "no verdict here", ""),
+        subprocess.CompletedProcess(["ollama"], 0, "VERDICT: WAIT\nSUMMARY: mixed", ""),
+    ])
+    prompts = []
+
+    def fake_run(argv, *a, **k):
+        prompts.append(argv[-1])
+        return next(replies)
+
+    monkeypatch.setattr(gemini, "_run_command", fake_run)
+    res = gemini._ollama_fallback("XIC.TO", "prompt", {"ai": {"ollama_model": "m"}}, "t", ["429 quota"])
+    assert res and res.ok and res.verdict == "WAIT"
+    assert len(prompts) == 2
+    assert "no other text" in prompts[1]
+
+
+def test_snippet_keeps_head_and_tail():
+    out = gemini._snippet("a" * 300 + "TAIL" + "b" * 300, 100)
+    assert out.startswith("a" * 50)
+    assert out.endswith("b" * 50)
+    assert "..." in out
 
 
 def test_query_gemini_end_to_end_markdown(monkeypatch):

@@ -490,6 +490,14 @@ def _is_unusable_error(text: str) -> bool:
     return "unusable analysis" in (text or "").lower()
 
 
+def _snippet(text: str, limit: int = 500) -> str:
+    text = (text or "").strip() or "(empty response)"
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half].rstrip()}\n...\n{text[-half:].lstrip()}"
+
+
 def _ollama_fallback(
     symbol: str,
     prompt: str,
@@ -580,19 +588,57 @@ def _ollama_fallback(
             pass
     verdict, summary = parse_analysis(symbol, text)
     if _is_unusable_analysis(text, verdict):
-        note = (
-            f"Prior AI attempts failed:\n{prior_text}\n"
-            f"Ollama fallback ({model}) returned no usable verdict:\n{(text or '(empty response)')[:500]}"
+        first_text = text
+        retry_timeout = min(ot, 90)  # bound the retry so a stuck model doesn't double the wait
+        if progress:
+            try:
+                progress(f"retrying Ollama with a strict verdict prompt [{model}]", symbol)
+            except Exception:
+                pass
+        strict_prompt = (
+            "Use ONLY this live market data snapshot:\n"
+            f"{snapshot}\n\n"
+            "Reply with exactly two lines and no other text:\n"
+            "VERDICT: one of BUY, WAIT, HOLD, or SELL\n"
+            "SUMMARY: one short sentence"
         )
-        return AnalysisResult(
-            symbol,
-            "ERROR",
-            "Ollama fallback returned no usable verdict",
-            note,
-            False,
-            note,
-            checked_at,
-        )
+        retry_text = ""
+        retry_err = ""
+        try:
+            proc = _run_command([resolved, "run", model, strict_prompt], retry_timeout, cancel)
+            out = (proc.stdout or "").strip()
+            err = (proc.stderr or "").strip()
+            retry_text = out if out else err
+            if proc.returncode != 0 and not out:
+                retry_err = (err or retry_text or f"exit {proc.returncode}")[:500]
+            else:
+                verdict, summary = parse_analysis(symbol, retry_text)
+                text = retry_text
+        except subprocess.TimeoutExpired:
+            retry_err = f"timed out after {retry_timeout}s"
+        except AnalysisCancelled:
+            raise
+        except Exception as e:
+            retry_err = str(e)
+
+        if retry_err or _is_unusable_analysis(retry_text, verdict):
+            note = (
+                f"Prior AI attempts failed:\n{prior_text}\n"
+                f"Ollama fallback ({model}) returned no usable verdict after strict retry:\n"
+                f"first reply:\n{_snippet(first_text)}\n\n"
+                f"retry reply:\n{_snippet(retry_text)}"
+            )
+            if retry_err:
+                note += f"\nretry error: {retry_err}"
+            return AnalysisResult(
+                symbol,
+                "ERROR",
+                "Ollama fallback returned no usable verdict",
+                note,
+                False,
+                note,
+                checked_at,
+            )
     header = (
         f"[Fallback: local Ollama {model} using live Yahoo Finance snapshot because prior AI attempts failed]\n"
         f"Prior attempts:\n{prior_text}\n\n"

@@ -74,7 +74,8 @@ Solid arrows are requests; dashed arrows are responses.
 3. If the configured CLI is `agy` and fails on quota/refusal/timeout, the
    fallback models in `ai.agy_fallback_models` are tried. If those fail too,
    the Ollama fallback builds a prompt from a live Yahoo Finance snapshot and
-   asks the local model.
+   asks the local model. If the reply has no explicit verdict, it retries once
+   with a strict two-line prompt.
 4. `parse_analysis()` extracts `VERDICT` and `SUMMARY`. Results are written to
    `last_results` in the config and shown in the tray, details dialog and
    notification when the verdict is in `notify_on`.
