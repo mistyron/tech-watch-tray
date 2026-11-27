@@ -47,6 +47,12 @@ def test_parse_analysis_reconciles_wait():
     assert v == "WAIT"
 
 
+def test_parse_analysis_rejects_template_verdict_choices():
+    assert not gemini.VERDICT_RE.search("VERDICT: BUY|WAIT|HOLD|SELL")
+    assert not gemini.VERDICT_RE.search("VERDICT: BUY, WAIT, HOLD, or SELL")
+    assert gemini.parse_analysis("X", "VERDICT: BUY|WAIT|HOLD|SELL")[0] == "WAIT"
+
+
 def test_parse_analysis_heuristics():
     assert gemini.parse_analysis("X", "You should buy and accumulate")[0] == "BUY"
     assert gemini.parse_analysis("X", "Wait and see for now")[0] == "WAIT"
@@ -480,7 +486,7 @@ def test_ollama_fallback_retries_with_strict_prompt(monkeypatch):
     monkeypatch.setattr(gemini.shutil, "which", lambda c: "/bin/ollama")
     monkeypatch.setattr(gemini, "fetch_live_snapshot", lambda s: ("LIVE DATA", ""))
     replies = iter([
-        subprocess.CompletedProcess(["ollama"], 0, "no verdict here", ""),
+        subprocess.CompletedProcess(["ollama"], 0, "VERDICT: BUY|WAIT|HOLD|SELL", ""),
         subprocess.CompletedProcess(["ollama"], 0, "VERDICT: WAIT\nSUMMARY: mixed", ""),
     ])
     prompts = []
@@ -493,6 +499,9 @@ def test_ollama_fallback_retries_with_strict_prompt(monkeypatch):
     res = gemini._ollama_fallback("XIC.TO", "prompt", {"ai": {"ollama_model": "m"}}, "t", ["429 quota"])
     assert res and res.ok and res.verdict == "WAIT"
     assert len(prompts) == 2
+    assert "today's date" in prompts[0]
+    assert "today's date" in prompts[1]
+    assert "do not refuse" in prompts[0].lower()
     assert "no other text" in prompts[1]
 
 

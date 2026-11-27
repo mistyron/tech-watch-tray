@@ -48,6 +48,22 @@ def test_watchdog_delay_accounts_for_fallbacks():
     assert app_mod._watchdog_delay_ms({"ai": {"timeout_seconds": "bad"}}, 1) == 420_000
 
 
+def test_confirm_buy_requires_three_consecutive_signals():
+    verdict, summary, streak = app_mod._confirm_buy(None, "BUY", "up")
+    assert (verdict, streak) == ("WAIT", 1)
+    assert "1/3" in summary
+
+    verdict, summary, streak = app_mod._confirm_buy({"buy_streak": 1}, "BUY", "up")
+    assert (verdict, streak) == ("WAIT", 2)
+    assert "2/3" in summary
+
+    assert app_mod._confirm_buy({"buy_streak": 2}, "BUY", "up") == ("BUY", "up", 3)
+    assert app_mod._confirm_buy({"buy_streak": 3}, "BUY", "up") == ("BUY", "up", 3)
+    assert app_mod._confirm_buy({"buy_streak": "bad"}, "BUY", "up")[0] == "WAIT"
+    assert app_mod._confirm_buy({"buy_streak": 2}, "WAIT", "mixed") == ("WAIT", "mixed", 0)
+    assert app_mod._confirm_buy({"buy_streak": 2}, "ERROR", "boom") == ("ERROR", "boom", 0)
+
+
 def test_settings_dialog_tolerates_bad_timeouts(qapp):
     dlg = app_mod.SettingsDialog({"ai": {"timeout_seconds": "2m", "ollama_timeout_seconds": 99999}})
     assert dlg.ai_timeout.value() == 180
@@ -66,6 +82,15 @@ def test_details_dialog_shows_elapsed_status(qapp):
     assert "receiving response" in dlg.overview_table.item(0, 4).text()
     assert "1m" in dlg.status_label.text()
     dlg._status_timer.stop()
+    dlg.close()
+
+
+def test_details_dialog_shows_queued_status(qapp):
+    dlg = app_mod.DetailsDialog({"symbols": ["A.TO"], "last_results": {}})
+    dlg.set_check_status({"A.TO": "queued"}, {"A.TO": datetime.now()})
+    assert dlg.overview_table.item(0, 2).text() == "QUEUED"
+    assert dlg.overview_table.item(0, 4).text() == "Queued for update…"
+    assert not dlg._status_timer.isActive()
     dlg.close()
 
 
@@ -545,6 +570,7 @@ def test_check_single_symbol_starts_busy_indicator(qapp, monkeypatch):
             self._check_generation = 0
             self._check_status = {}
             self._status_since = {}
+            self._check_queue = []
             self._check_started_at = None
             self.calls = []
             self._update_tray_state = lambda: self.calls.append("tray")
@@ -559,6 +585,30 @@ def test_check_single_symbol_starts_busy_indicator(qapp, monkeypatch):
     assert tray.check_in_progress is True
     assert tray._check_status == {"A.TO": "pending"}
     assert tray.calls == ["tray", "menu", "busy"]
+
+
+def test_check_single_symbol_queues_while_check_in_progress():
+    class FakeTray:
+        check_single_symbol = app_mod.TrayApp.check_single_symbol
+
+        def __init__(self):
+            self.check_in_progress = True
+            self.cfg = {"symbols": ["A.TO", "B.TO"], "last_results": {}}
+            self._check_status = {"A.TO": "receiving response"}
+            self._status_since = {"A.TO": datetime.now()}
+            self._check_queue = []
+            self.calls = []
+            self._sync_details_status = lambda: self.calls.append("sync")
+            self.tray = type("T", (), {"showMessage": lambda self, *a, **k: None})()
+
+    tray = FakeTray()
+    tray.check_single_symbol("B.TO")
+    assert tray._check_queue == ["B.TO"]
+    assert tray._check_status["B.TO"] == "queued"
+    assert tray.calls == ["sync"]
+
+    tray.check_single_symbol("B.TO")
+    assert tray._check_queue == ["B.TO"]
 
 
 def test_on_progress_resets_timer_for_next_symbol():
@@ -694,6 +744,121 @@ def test_manage_symbols_saves_and_refreshes(monkeypatch):
     tray.manage_symbols()
     assert tray.cfg["symbols"] == ["AAPL"]
     assert tray.calls == ["save", "timer", "menu", "data", "sync"]
+
+
+def test_tray_icon_alert_for_buy_independent_of_notify_setting():
+    class FakeTray:
+        _update_tray_state = app_mod.TrayApp._update_tray_state
+
+        def __init__(self):
+            self.check_in_progress = False
+            self.cfg = {
+                "symbols": ["A.TO"],
+                "last_results": {"A.TO": {"verdict": "BUY"}},
+                "notify_on": ["SELL"],
+            }
+            self.states = []
+            self._check_status = {}
+            self.tray = type(
+                "T",
+                (),
+                {"setIcon": lambda self, icon: None, "setToolTip": lambda self, tip: None},
+            )()
+
+        def _stop_busy_indicator(self):
+            pass
+
+        def _results(self):
+            return self.cfg["last_results"]
+
+        def _icon_for_state(self, state):
+            self.states.append(state)
+            return app_mod._tray_icon(state)
+
+    tray = FakeTray()
+    tray._update_tray_state()
+    assert tray.states == ["alert"]
+
+    tray.cfg["last_results"]["A.TO"]["verdict"] = "WAIT"
+    tray._update_tray_state()
+    assert tray.states[-1] == "ok"
+
+    tray.cfg["last_results"]["B.TO"] = {"verdict": "ERROR"}
+    tray.cfg["symbols"] = ["A.TO", "B.TO"]
+    tray.cfg["last_results"]["A.TO"]["verdict"] = "BUY"
+    tray._update_tray_state()
+    assert tray.states[-1] == "error"
+
+
+def test_update_tray_state_shows_checking_icon_while_queued_or_updating(qapp):
+    class Tray:
+        def __init__(self):
+            self.icon = app_mod._tray_icon("alert")
+
+        def setIcon(self, icon):
+            self.icon = icon
+
+        def setToolTip(self, tip):
+            pass
+
+    class FakeTray:
+        _update_tray_state = app_mod.TrayApp._update_tray_state
+        _icon_for_state = app_mod.TrayApp._icon_for_state
+
+        def __init__(self, check_in_progress, status):
+            self.check_in_progress = check_in_progress
+            self._check_status = status
+            self._busy_base_icon = None
+            self.busy_timer = type("T", (), {"isActive": lambda self: False})()
+            self.tray = Tray()
+
+        def _checking_tooltip(self):
+            return ""
+
+    def icon_color(tray):
+        color = tray.tray.icon.pixmap(64, 64).toImage().pixelColor(10, 10)
+        return color.red(), color.green(), color.blue()
+
+    for in_progress, status in (
+        (True, {}),
+        (True, {"A.TO": "queued"}),
+        (False, {"A.TO": "pending"}),
+        (False, {"A.TO": "receiving response"}),
+    ):
+        tray = FakeTray(in_progress, status)
+        tray._update_tray_state()
+        assert icon_color(tray) == (41, 128, 185)
+
+
+def test_busy_indicator_uses_checking_icon_not_green(qapp):
+    class FakeTray:
+        _start_busy_indicator = app_mod.TrayApp._start_busy_indicator
+        _animate_busy_icon = app_mod.TrayApp._animate_busy_icon
+        _busy_pixmap = app_mod.TrayApp._busy_pixmap
+        _icon_for_state = app_mod.TrayApp._icon_for_state
+
+        def __init__(self):
+            self.check_in_progress = True
+            self._busy_angle = 0
+            self._busy_base_icon = None
+            self.busy_timer = type("T", (), {"isActive": lambda self: False, "start": lambda self: None})()
+            self.tray = type(
+                "T",
+                (),
+                {
+                    "icon": lambda self: app_mod._tray_icon("alert"),
+                    "setIcon": lambda self, icon: None,
+                    "setToolTip": lambda self, tip: None,
+                },
+            )()
+
+        def _checking_tooltip(self):
+            return ""
+
+    tray = FakeTray()
+    tray._start_busy_indicator()
+    color = tray._busy_pixmap(0).toImage().pixelColor(10, 10)
+    assert (color.red(), color.green(), color.blue()) == (41, 128, 185)
 
 
 def test_tray_icon_and_pixmap(qapp):
@@ -881,6 +1046,7 @@ def test_finished_clears_status_and_syncs_details():
             self._active_thread = object()
             self._check_status = {"HURA.TO": "receiving response"}
             self._status_since = {"HURA.TO": datetime.now()}
+            self._check_queue = []
             self._check_started_at = datetime.now()
             self.calls = []
             self._rebuild_menu = lambda: self.calls.append("menu")
@@ -897,6 +1063,47 @@ def test_finished_clears_status_and_syncs_details():
     assert tray.calls == ["menu", "data", "sync"]
 
 
+def test_finished_starts_next_queued_check(monkeypatch):
+    started = []
+
+    class FakeWorker:
+        def __init__(self, symbols, cfg, signals):
+            started.append(list(symbols))
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(app_mod, "AnalysisWorker", FakeWorker)
+    monkeypatch.setattr(app_mod.QTimer, "singleShot", staticmethod(lambda *a, **k: None))
+
+    class FakeTray:
+        _on_finished = app_mod.TrayApp._on_finished
+        check_single_symbol = app_mod.TrayApp.check_single_symbol
+
+        def __init__(self):
+            self.check_in_progress = True
+            self._active_thread = object()
+            self.cfg = {"symbols": ["A.TO", "B.TO", "C.TO"], "last_results": {}}
+            self._check_status = {"A.TO": "receiving response", "B.TO": "queued", "C.TO": "queued"}
+            self._status_since = {s: datetime.now() for s in self.cfg["symbols"]}
+            self._check_queue = ["B.TO", "C.TO"]
+            self._check_started_at = datetime.now()
+            self._check_generation = 0
+            self._rebuild_menu = lambda: None
+            self._refresh_details_data = lambda: None
+            self._sync_details_status = lambda: None
+            self._update_tray_state = lambda: None
+            self._start_busy_indicator = lambda: None
+            self.tray = type("T", (), {"showMessage": lambda self, *a, **k: None})()
+
+    tray = FakeTray()
+    tray._on_finished()
+    assert started == [["B.TO"]]
+    assert tray.check_in_progress is True
+    assert tray._check_status == {"B.TO": "pending", "C.TO": "queued"}
+    assert tray._check_queue == ["C.TO"]
+
+
 def test_cancel_check_calls_worker_and_notifies():
     class Worker:
         def __init__(self):
@@ -911,6 +1118,10 @@ def test_cancel_check_calls_worker_and_notifies():
         def __init__(self):
             self.worker = Worker()
             self._active_thread = self.worker
+            self._check_queue = []
+            self._check_status = {}
+            self._status_since = {}
+            self._sync_details_status = lambda: None
             self.messages = []
             self.tray = type(
                 "Tray",
@@ -946,6 +1157,7 @@ def test_watchdog_resets_even_if_worker_still_alive():
             self._check_generation = 0
             self._check_status = {"A": "pending"}
             self._status_since = {"A": datetime.now()}
+            self._check_queue = []
             self._check_started_at = datetime.now()
             self.calls = []
             self._rebuild_menu = lambda: self.calls.append("menu")
@@ -1019,7 +1231,7 @@ def test_notification_repeats_for_same_verdict_on_new_day():
         _on_result = app_mod.TrayApp._on_result
 
         def __init__(self):
-            self.cfg = {"last_results": {}, "notify_on": ["BUY"]}
+            self.cfg = {"last_results": {"AAPL": {"buy_streak": 2}}, "notify_on": ["BUY"]}
             self._check_status = {}
             self._status_since = {}
             self._last_notified = {}
@@ -1047,6 +1259,10 @@ def test_notification_repeats_for_same_verdict_on_new_day():
         return app_mod.AnalysisResult("AAPL", "BUY", "up", "", True, "", f"2024-05-{day}T12:00:00+00:00")
 
     tray._on_result(result(6))
+    entry = tray.cfg["last_results"]["AAPL"]
+    assert entry["verdict"] == "BUY"
+    assert entry["raw_verdict"] == "BUY"
+    assert entry["buy_streak"] == 3
     tray._on_result(result(6))
     tray._on_result(result(7))
     assert len(tray.messages) == 2

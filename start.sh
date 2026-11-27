@@ -38,6 +38,8 @@ Environment:
   TECH_WATCH_VENV         Virtualenv directory (default: .venv)
   TECH_WATCH_PYTHON       Python used to create the virtualenv (default: python3)
   TECH_WATCH_INSTALL_AGY  Install agy into the app image (default: 0)
+  TECH_WATCH_AGY_BIN      Host agy binary to mount into the app container
+  TECH_WATCH_GEMINI_HOME  Host agy state directory (default: ~/.gemini)
   TECH_WATCH_QT_PLATFORM  Override Qt platform inside the app container
   OLLAMA_MODEL            Model to ensure is present (default: config ai.ollama_model)
 
@@ -123,6 +125,8 @@ case "$APP_MODE" in
         ;;
 esac
 
+CONTAINER_AGY_MOUNTS=()
+
 setup_container_app_env() {
     TECH_WATCH_UID="$(id -u)"
     TECH_WATCH_GID="$(id -g)"
@@ -168,6 +172,14 @@ setup_container_app_env() {
     export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}"
     export TECH_WATCH_QT_PLATFORM="${TECH_WATCH_QT_PLATFORM:-}"
     export TECH_WATCH_INSTALL_AGY="${TECH_WATCH_INSTALL_AGY:-0}"
+    TECH_WATCH_AGY_BIN="${TECH_WATCH_AGY_BIN:-$HOME/.local/bin/agy}"
+    TECH_WATCH_GEMINI_HOME="${TECH_WATCH_GEMINI_HOME:-$HOME/.gemini}"
+    export TECH_WATCH_AGY_BIN TECH_WATCH_GEMINI_HOME
+    CONTAINER_AGY_MOUNTS=()
+    if [[ -x "$TECH_WATCH_AGY_BIN" && -d "$TECH_WATCH_GEMINI_HOME" ]]; then
+        CONTAINER_AGY_MOUNTS+=(-v "$TECH_WATCH_AGY_BIN:/usr/local/bin/agy:ro")
+        CONTAINER_AGY_MOUNTS+=(-v "$TECH_WATCH_GEMINI_HOME:/home/techwatch/.gemini")
+    fi
 }
 
 compose_cmd() {
@@ -419,10 +431,10 @@ if [[ "$APP_MODE" == "container" ]]; then
     docker rm -f tech-watch-app >/dev/null 2>&1 || true
     stop_startup_dialog
     if [[ "$MODE" == container ]]; then
-        compose_cmd run --rm -T --name tech-watch-app app "${APP_ARGS[@]}"
+        compose_cmd run --rm -T --name tech-watch-app "${CONTAINER_AGY_MOUNTS[@]}" app "${APP_ARGS[@]}"
         exit $?
     fi
-    compose_cmd run --rm -T --name tech-watch-app --no-deps app "${APP_ARGS[@]}"
+    compose_cmd run --rm -T --name tech-watch-app --no-deps "${CONTAINER_AGY_MOUNTS[@]}" app "${APP_ARGS[@]}"
     exit $?
 fi
 

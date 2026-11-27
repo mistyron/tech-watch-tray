@@ -110,6 +110,23 @@ def _watchdog_delay_ms(cfg: dict[str, Any], symbol_count: int) -> int:
     return min(86_400_000, max(30_000, max(1, symbol_count) * per_symbol * 1000))
 
 
+BUY_CONFIRMATIONS = 3
+
+
+def _confirm_buy(previous: dict[str, Any] | None, verdict: str, summary: str) -> tuple[str, str, int]:
+    verdict = (verdict or "").upper()
+    if verdict != "BUY":
+        return verdict, summary, 0
+    try:
+        streak = int((previous or {}).get("buy_streak") or 0) + 1
+    except (TypeError, ValueError):
+        streak = 1
+    if streak < BUY_CONFIRMATIONS:
+        prefix = f"BUY signal {streak}/{BUY_CONFIRMATIONS} — waiting for confirmation."
+        return "WAIT", f"{prefix} {summary}".strip(), streak
+    return verdict, summary, BUY_CONFIRMATIONS
+
+
 def _tray_icon_pixmap(state: str, size: int = 64) -> QPixmap:
     states = {
         "idle": {"bg": QColor(52, 73, 94), "fg": QColor(236, 240, 241), "accent": QColor(149, 165, 166)},
@@ -926,7 +943,7 @@ class DetailsDialog(QDialog):
         for sym in list(self._status_since):
             if sym not in self.check_status:
                 del self._status_since[sym]
-        if any(st != "pending" for st in self.check_status.values()):
+        if any(st not in {"pending", "queued"} for st in self.check_status.values()):
             self._status_timer.start()
         else:
             self._status_timer.stop()
@@ -945,7 +962,7 @@ class DetailsDialog(QDialog):
         return f"UPDATING {elapsed}" if elapsed else "UPDATING…"
 
     def _tick_status(self) -> None:
-        active = {sym: st for sym, st in self.check_status.items() if st != "pending"}
+        active = {sym: st for sym, st in self.check_status.items() if st not in {"pending", "queued"}}
         if not active:
             self._status_timer.stop()
             self._update_status_bar()
@@ -974,7 +991,7 @@ class DetailsDialog(QDialog):
         if not status:
             self.status_label.setText("Ready")
             return
-        active = {sym: st for sym, st in status.items() if st != "pending"}
+        active = {sym: st for sym, st in status.items() if st not in {"pending", "queued"}}
         if not active:
             self.status_label.setText("Checking — waiting for next security…")
             return
@@ -1011,8 +1028,8 @@ class DetailsDialog(QDialog):
                 checked = self._fmt_time(data.get("checked_at"))
                 summary = str(data.get("summary") or "")
                 status = self.check_status.get(symbol)
-                if status == "pending":
-                    verdict = "PENDING"
+                if status in {"pending", "queued"}:
+                    verdict = "QUEUED" if status == "queued" else "PENDING"
                     summary = summary or "Queued for update…"
                 elif status:
                     verdict = self._updating_label(symbol)
@@ -1069,7 +1086,7 @@ class DetailsDialog(QDialog):
                     verdict_item.setForeground(Qt.GlobalColor.darkYellow)
                 elif v_up.startswith("UPDATING"):
                     verdict_item.setForeground(QColor(61, 174, 233))
-                elif v_up == "PENDING":
+                elif v_up in {"PENDING", "QUEUED"}:
                     verdict_item.setForeground(Qt.GlobalColor.gray)
                 else:
                     verdict_item.setData(Qt.ItemDataRole.ForegroundRole, None)
@@ -1431,6 +1448,7 @@ class TrayApp(QObject):
         self._settings_dialog: SettingsDialog | None = None
         self._check_status: dict[str, str] = {}
         self._status_since: dict[str, datetime] = {}
+        self._check_queue: list[str] = []
         self._check_started_at: datetime | None = None
         self._check_generation = 0
         self._busy_angle = 0
@@ -1469,7 +1487,7 @@ class TrayApp(QObject):
         return _tray_icon(state)
 
     def _busy_pixmap(self, angle: int) -> QPixmap:
-        base = self._busy_base_icon or self.tray.icon() or self._icon_for_state("checking")
+        base = self._busy_base_icon or self._icon_for_state("checking")
         size = 64
         pm = base.pixmap(size, size)
         if pm.isNull():
@@ -1500,8 +1518,8 @@ class TrayApp(QObject):
 
     def _start_busy_indicator(self) -> None:
         self._busy_angle = 0
-        current = self.tray.icon()
-        self._busy_base_icon = current if not current.isNull() else self._icon_for_state("idle")
+        # Never inherit the green BUY icon while a check is running.
+        self._busy_base_icon = self._icon_for_state("checking")
         self._animate_busy_icon()
         if not self.busy_timer.isActive():
             self.busy_timer.start()
@@ -1571,15 +1589,6 @@ class TrayApp(QObject):
         self._update_tray_state()
 
     def check_single_symbol(self, symbol: str) -> None:
-        if self.check_in_progress:
-            log.info("Skipping single symbol check for %s: a check is already in progress", symbol)
-            self.tray.showMessage(
-                "Tech Watch Tray",
-                "A check is already in progress. Please wait for it to finish.",
-                QSystemTrayIcon.MessageIcon.Warning,
-                5000,
-            )
-            return
         symbols = [str(s).strip().upper() for s in self.cfg.get("symbols", []) if str(s).strip()]
         if not symbols:
             self.tray.showMessage(
@@ -1596,6 +1605,15 @@ class TrayApp(QObject):
                 QSystemTrayIcon.MessageIcon.Warning,
                 5000,
             )
+            return
+        if self.check_in_progress:
+            if symbol in self._check_status:
+                return
+            log.info("Queueing single symbol check for %s", symbol)
+            self._check_queue.append(symbol)
+            self._check_status[symbol] = "queued"
+            self._status_since[symbol] = datetime.now()
+            self._sync_details_status()
             return
         log.info("Starting single symbol check for %s", symbol)
         self.check_in_progress = True
@@ -1634,26 +1652,28 @@ class TrayApp(QObject):
         return f"Tech Watch Tray: checking AI…{suffix}"
 
     def _update_tray_state(self) -> None:
-        if self.check_in_progress:
+        if self.check_in_progress or self._check_status:
+            if not self.busy_timer.isActive():
+                self._busy_base_icon = self._icon_for_state("checking")
+                self.tray.setIcon(self._busy_base_icon)
             self.tray.setToolTip(self._checking_tooltip())
             return
 
         self._stop_busy_indicator()
         results = self._results()
-        notify_on = {str(v).upper() for v in (self.cfg.get("notify_on") or ["BUY"])}
-        alert = False
+        buy = False
         error = False
         lines = []
         for symbol in self.cfg.get("symbols", []):
             data = results.get(symbol) or {}
             verdict = str(data.get("verdict") or "—").upper()
-            if verdict in notify_on and verdict not in {"", "—", "UNKNOWN"}:
-                alert = True
+            if verdict == "BUY":
+                buy = True
             if verdict == "ERROR":
                 error = True
             lines.append(f"{symbol}: {verdict} @ {_fmt_time(data.get('checked_at'))}")
 
-        state = "alert" if alert else "error" if error else "idle" if not lines else "ok"
+        state = "error" if error else "alert" if buy else "idle" if not lines else "ok"
         self.tray.setIcon(self._icon_for_state(state))
         tip = "Tech Watch Tray\n" + ("\n".join(lines) if lines else "No securities configured")
         self.tray.setToolTip(tip[:1024])
@@ -1789,7 +1809,19 @@ class TrayApp(QObject):
         if not isinstance(result_obj, AnalysisResult):
             return
         results = self._results()
-        results[result_obj.symbol] = result_obj.to_dict()
+        previous = results.get(result_obj.symbol)
+        if not isinstance(previous, dict):
+            previous = {}
+        raw_verdict = (result_obj.verdict or "").upper()
+        verdict, summary, buy_streak = _confirm_buy(previous, raw_verdict, result_obj.summary)
+        if verdict != raw_verdict:
+            log.info("%s: %s", result_obj.symbol, summary)
+        result_obj.verdict = verdict
+        result_obj.summary = summary
+        entry = result_obj.to_dict()
+        entry["raw_verdict"] = raw_verdict
+        entry["buy_streak"] = buy_streak
+        results[result_obj.symbol] = entry
         self.cfg["last_results"] = results
         self._check_status.pop(result_obj.symbol, None)
         self._status_since.pop(result_obj.symbol, None)
@@ -1829,6 +1861,16 @@ class TrayApp(QObject):
         self._check_status = {}
         self._status_since = {}
         self._check_started_at = None
+        while self._check_queue:
+            next_symbol = self._check_queue.pop(0)
+            remaining = list(self._check_queue)
+            self.check_single_symbol(next_symbol)
+            if self.check_in_progress:
+                for symbol in remaining:
+                    self._check_status[symbol] = "queued"
+                    self._status_since[symbol] = datetime.now()
+                self._sync_details_status()
+                return
         self._rebuild_menu()
         self._refresh_details_data()
         self._sync_details_status()
@@ -1849,6 +1891,7 @@ class TrayApp(QObject):
         self._check_status = {}
         self._status_since = {}
         self._check_started_at = None
+        self._check_queue.clear()
         self._rebuild_menu()
         self._refresh_details_data()
         self._sync_details_status()
@@ -1862,6 +1905,11 @@ class TrayApp(QObject):
     def cancel_check(self) -> None:
         t = self._active_thread
         if t is not None and hasattr(t, "cancel"):
+            self._check_queue.clear()
+            for symbol in [s for s, st in self._check_status.items() if st == "queued"]:
+                self._check_status.pop(symbol, None)
+                self._status_since.pop(symbol, None)
+            self._sync_details_status()
             t.cancel()
             self.tray.showMessage(
                 "Tech Watch Tray",

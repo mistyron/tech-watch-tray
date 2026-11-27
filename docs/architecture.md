@@ -69,6 +69,8 @@ Solid arrows are requests; dashed arrows are responses.
 
 1. `TrayApp` starts a check on startup (if due), on the configured interval, or
    from **Check all now**; each run spawns one `AnalysisWorker` thread.
+   Per-symbol rechecks requested while a check is running are queued in
+   `TrayApp._check_queue` and started one after another as each run finishes.
 2. The worker calls `query_gemini()` per symbol, which renders `query_template`
    and runs `ai.command` as a subprocess.
 3. If the configured CLI is `agy` and fails on quota/refusal/timeout, the
@@ -76,9 +78,11 @@ Solid arrows are requests; dashed arrows are responses.
    the Ollama fallback builds a prompt from a live Yahoo Finance snapshot and
    asks the local model. If the reply has no explicit verdict, it retries once
    with a strict two-line prompt.
-4. `parse_analysis()` extracts `VERDICT` and `SUMMARY`. Results are written to
-   `last_results` in the config and shown in the tray, details dialog and
-   notification when the verdict is in `notify_on`.
+4. `parse_analysis()` extracts `VERDICT` and `SUMMARY`. A BUY is only surfaced
+   after three consecutive BUY results; earlier signals show as WAIT with a
+   `BUY signal n/3` summary. Results are written to `last_results` (including
+   `raw_verdict` and `buy_streak`) and shown in the tray, details dialog and
+   notification when the confirmed verdict is in `notify_on`.
 
 The screener is independent of the AI path: it scrapes the TSX constituent
 list, downloads daily history in batches with `yfinance`, computes SMA/EMA/RSI/

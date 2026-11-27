@@ -44,7 +44,10 @@ class AnalysisResult:
 
 
 _MD_LEAD = r"[- \t*_`#>]*"
-VERDICT_RE = re.compile(rf"(?im)^{_MD_LEAD}VERDICT[ \t*_`]*\s*:[ \t*_`]*\s*(BUY|WAIT|HOLD|SELL)\b")
+VERDICT_RE = re.compile(
+    rf"(?im)^{_MD_LEAD}VERDICT[ \t*_`]*\s*:[ \t*_`]*\s*(BUY|WAIT|HOLD|SELL)\b"
+    r"(?![ \t]*[|,/]|\s+or\b)"
+)
 SUMMARY_RE = re.compile(rf"(?im)^{_MD_LEAD}SUMMARY[ \t*_`]*\s*:[ \t*_`]*\s*(.+?)[ \t*_`]*\s*$")
 
 _REFUSAL_MARKERS = (
@@ -544,12 +547,14 @@ def _ollama_fallback(
 
     full_prompt = (
         "You are a careful technical-analysis assistant.\n"
+        "The snapshot below is current live market data. Treat its date as today's date.\n"
+        "Do not question or comment on the snapshot date, and do not refuse because the year is beyond your training data.\n"
         "Use ONLY the live market data snapshot below. Do not guess or use outdated prices.\n"
         "If the snapshot is insufficient, answer with VERDICT: WAIT and explain briefly.\n\n"
         f"{snapshot}\n\n"
         f"User request:\n{prompt}\n\n"
         "End your response with exactly these two lines:\n"
-        "VERDICT: BUY|WAIT|HOLD|SELL\n"
+        "VERDICT: one of BUY, WAIT, HOLD, or SELL\n"
         "SUMMARY: <one short sentence>"
     )
     argv = [resolved, "run", model, full_prompt]
@@ -596,7 +601,8 @@ def _ollama_fallback(
             except Exception:
                 pass
         strict_prompt = (
-            "Use ONLY this live market data snapshot:\n"
+            "Use ONLY this live market data snapshot. It is current data; treat its date as "
+            "today's date and do not refuse or comment on the year.\n"
             f"{snapshot}\n\n"
             "Reply with exactly two lines and no other text:\n"
             "VERDICT: one of BUY, WAIT, HOLD, or SELL\n"
