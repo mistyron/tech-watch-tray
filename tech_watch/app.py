@@ -276,7 +276,9 @@ class TerminalPanel(QWidget):
             box.toggled.connect(self._levels_changed)
             self.checks[level] = box
             level_row.addWidget(box)
+        level_row.addStretch(1)
         self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setFixedWidth(70)
         self.clear_btn.setToolTip("Clear logs")
         self.clear_btn.clicked.connect(self.clear_logs)
         level_row.addWidget(self.clear_btn)
