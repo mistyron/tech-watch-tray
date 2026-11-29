@@ -441,19 +441,6 @@ def test_details_dialog_saves_and_restores_maximized_state(qapp, tmp_path, monke
     dlg2.close()
 
 
-def test_details_dialog_terminal_runs_shell_command(qapp):
-    dlg = app_mod.DetailsDialog({"symbols": ["A.TO"], "last_results": {}})
-    term = dlg.terminal
-    term.input.setText("echo terminal-$((1+1))")
-    term.input.returnPressed.emit()
-    deadline = time.time() + 5
-    while time.time() < deadline and "terminal-2" not in term.output.toPlainText():
-        qapp.processEvents()
-        time.sleep(0.02)
-    assert "terminal-2" in term.output.toPlainText()
-    dlg.close()
-
-
 def test_details_dialog_check_button_invokes_callback(qapp):
     checked = []
     callback = checked.append

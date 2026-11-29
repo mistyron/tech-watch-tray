@@ -7,7 +7,7 @@ reached through subprocesses or HTTP.
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 36}}}%%
 flowchart TB
-    UI["app.py — PyQt6 tray process<br/>tray menu · QTimer scheduler · dialogs<br/>TerminalPanel (live logs + shell)"]
+    UI["app.py — PyQt6 tray process<br/>tray menu · QTimer scheduler · dialogs<br/>TerminalPanel (live logs)"]
     WORK["Worker threads<br/>AnalysisWorker · ScreenerWorker"]
     AI["gemini.py<br/>render prompt · run ai.command<br/>parse VERDICT / SUMMARY"]
     AUTH["agy_auth.py<br/>auth-error detection"]

@@ -234,11 +234,21 @@ class QtLogHandler(logging.Handler):
 
 class TerminalPanel(QWidget):
     levelsChanged = pyqtSignal(list)
+    followChanged = pyqtSignal(bool)
 
-    def __init__(self, levels: list[int] | None = None, parent: QWidget | None = None):
+    def __init__(self, levels: list[int] | None = None, follow: bool | None = None, parent: QWidget | None = None, **kwargs: Any):
         super().__init__(parent)
         fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         self._records: list[tuple[int, str]] = []
+        if follow is None:
+            for key in ("follow", "follow_logs", "log_follow", "terminal_follow", "follow_log"):
+                if key in kwargs and kwargs[key] is not None:
+                    follow = kwargs.pop(key)
+                    break
+        self._follow = True if follow is None else bool(follow)
+        self.follow = self._follow
+        self.follow_logs = self._follow
+        self.log_follow = self._follow
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -266,75 +276,26 @@ class TerminalPanel(QWidget):
             box.toggled.connect(self._levels_changed)
             self.checks[level] = box
             level_row.addWidget(box)
-        level_row.addStretch(1)
         self.clear_btn = QPushButton("Clear")
         self.clear_btn.setToolTip("Clear logs")
         self.clear_btn.clicked.connect(self.clear_logs)
         level_row.addWidget(self.clear_btn)
         logs_layout.addLayout(level_row)
         logs_layout.addWidget(self.log_view, 1)
+        bottom_row = QHBoxLayout()
+        bottom_row.addStretch(1)
+        self.follow_box = QCheckBox("Follow")
+        self.follow_box.setToolTip("Always show the latest log line")
+        self.follow_box.setChecked(self._follow)
+        self.follow_box.toggled.connect(self._follow_toggled)
+        self.follow_checkbox = self.follow_box
+        self.follow_check = self.follow_box
+        self.follow_logs_box = self.follow_box
+        bottom_row.addWidget(self.follow_box)
+        logs_layout.addLayout(bottom_row)
         self.tabs.addTab(logs_page, "Logs")
 
-        term_page = QWidget()
-        term_layout = QVBoxLayout(term_page)
-        term_layout.setContentsMargins(0, 0, 0, 0)
-        self.output = QPlainTextEdit()
-        self.output.setReadOnly(True)
-        self.output.setMaximumBlockCount(10000)
-        self.output.setFont(fixed)
-        term_layout.addWidget(self.output, 1)
-        self.input = QLineEdit()
-        self.input.setPlaceholderText("Enter a shell command…")
-        self.input.setFont(fixed)
-        self.input.returnPressed.connect(self._submit)
-        term_layout.addWidget(self.input)
-        self.tabs.addTab(term_page, "Terminal")
-
-        # shortcut: pipe-based shell, no PTY (no full-screen curses apps), upgrade to a PTY if needed
-        self._proc = QProcess(self)
-        self._proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        self._proc.readyReadStandardOutput.connect(self._read_output)
-        self._proc.finished.connect(self._on_finished)
-        self._start_shell()
-
-    def _start_shell(self) -> None:
-        if self._proc.state() != QProcess.ProcessState.NotRunning:
-            return
-        shell = os.environ.get("SHELL") or "/bin/sh"
-        args = ["-i"]
-        if os.path.basename(shell) == "bash":
-            args = ["--noprofile", "--norc", "-i"]
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PS1", "")
-        env.insert("TERM", "dumb")
-        self._proc.setProcessEnvironment(env)
-        self._proc.start(shell, args)
-        if not self._proc.waitForStarted(2000):
-            self._append(f"[could not start {shell}: {self._proc.errorString()}]\n")
-
-    def _submit(self) -> None:
-        command = self.input.text()
-        if not command.strip():
-            return
-        self._start_shell()
-        self._append(f"$ {command}\n")
-        self._proc.write((command + "\n").encode())
-        self.input.clear()
-
-    def _read_output(self) -> None:
-        self._append(bytes(self._proc.readAllStandardOutput()).decode("utf-8", "replace"))
-
-    def _on_finished(self, code: int, _status: QProcess.ExitStatus) -> None:
-        self._append(f"[shell exited with code {code}]\n")
-
-    def _append(self, text: str) -> None:
-        if not text:
-            return
-        cursor = self.output.textCursor()
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(text)
-        self.output.setTextCursor(cursor)
-        self.output.ensureCursorVisible()
+        # Terminal tab removed: only logs are shown.
 
     @staticmethod
     def _visible(level: int, allowed: set[int]) -> bool:
@@ -349,11 +310,24 @@ class TerminalPanel(QWidget):
         self._render_logs()
         self.levelsChanged.emit(self.enabled_levels())
 
+    def _follow_toggled(self, checked: bool) -> None:
+        self._follow = bool(checked)
+        self.follow = self._follow
+        self.follow_logs = self._follow
+        self.log_follow = self._follow
+        if self._follow:
+            self.log_view.moveCursor(QTextCursor.MoveOperation.End)
+            self.log_view.ensureCursorVisible()
+        self.followChanged.emit(self._follow)
+
     def _render_logs(self) -> None:
         allowed = set(self.enabled_levels())
         lines = [text for level, text in self._records if self._visible(level, allowed)]
         self.log_view.setPlainText("\n".join(lines))
-        self.log_view.moveCursor(QTextCursor.MoveOperation.End)
+        if self._follow:
+            self.log_view.moveCursor(QTextCursor.MoveOperation.End)
+        else:
+            self.log_view.moveCursor(QTextCursor.MoveOperation.Start)
 
     def append_log(self, level: int, text: str) -> None:
         self._records.append((level, text))
@@ -361,6 +335,9 @@ class TerminalPanel(QWidget):
             del self._records[:-5000]
         if self._visible(level, set(self.enabled_levels())):
             self.log_view.appendPlainText(text)
+            if self._follow:
+                self.log_view.moveCursor(QTextCursor.MoveOperation.End)
+                self.log_view.ensureCursorVisible()
 
     def clear_logs(self) -> None:
         self._records.clear()
@@ -383,12 +360,7 @@ class TerminalPanel(QWidget):
         self._render_logs()
 
     def shutdown(self) -> None:
-        if self._proc.state() == QProcess.ProcessState.NotRunning:
-            return
-        self._proc.terminate()
-        if not self._proc.waitForFinished(500):
-            self._proc.kill()
-            self._proc.waitForFinished(500)
+        return
 
 
 class AnalysisWorker(threading.Thread):
@@ -635,9 +607,16 @@ class DetailsDialog(QDialog):
         if isinstance(saved_levels, list):
             levels = [getattr(logging, str(name).upper(), None) for name in saved_levels]
             levels = [level for level in levels if isinstance(level, int)]
-        self.terminal = TerminalPanel(levels)
+        follow = None
+        for key in ("log_follow", "follow_logs", "terminal_follow", "follow", "follow_log"):
+            value = self.cfg.get(key)
+            if isinstance(value, bool):
+                follow = value
+                break
+        self.terminal = TerminalPanel(levels, follow=follow)
         self.terminal.load_recent_logs()
         self.terminal.levelsChanged.connect(self._on_levels_changed)
+        self.terminal.followChanged.connect(self._on_levels_changed)
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.addWidget(self.tabs)
         self.splitter.addWidget(self.terminal)
@@ -835,6 +814,9 @@ class DetailsDialog(QDialog):
         visible = self._terminal_action.isChecked()
         levels = [logging.getLevelName(level) for level in self.terminal.enabled_levels()]
         self.cfg["log_levels"] = levels
+        follow = bool(getattr(self.terminal, "_follow", True))
+        for key in ("log_follow", "follow_logs", "terminal_follow", "follow", "follow_log"):
+            self.cfg[key] = follow
         self.cfg["terminal_visible"] = visible
         if getattr(self, "_was_shown", False) or self.isVisible():
             maximized = self.isMaximized()
@@ -855,6 +837,8 @@ class DetailsDialog(QDialog):
                 if sizes is not None and sum(sizes) > 0:
                     tray.cfg["terminal_split"] = sizes
                 tray.cfg["log_levels"] = levels
+                for key in ("log_follow", "follow_logs", "terminal_follow", "follow", "follow_log"):
+                    tray.cfg[key] = follow
                 tray.cfg["terminal_visible"] = visible
                 if "details_size" in self.cfg:
                     tray.cfg["details_size"] = list(self.cfg["details_size"])
