@@ -13,7 +13,7 @@ A small Linux tray application for KDE/Plasma that monitors stock/security techn
 
 ## Architecture
 
-See [docs/architecture.md](docs/architecture.md) for the component and data-flow diagram.
+See [docs/architecture.md](docs/architecture.md) for the component and data-flow diagram, and [TechWatch_Architecture_DeepSeek.pptx](TechWatch_Architecture_DeepSeek.pptx) for a slide deck covering the architecture, runtime flow, AI/fallback path, and screener.
 
 ## Requirements
 
