@@ -45,6 +45,41 @@ def test_fmt_elapsed():
     assert app_mod._fmt_elapsed(now - timedelta(hours=2, minutes=5), now) == "2h 05m"
 
 
+def test_run_daily_check_if_due_schedules_remaining_interval():
+    class Timer:
+        def __init__(self):
+            self.started = []
+
+        def start(self, ms):
+            self.started.append(ms)
+
+    class FakeTray:
+        run_daily_check_if_due = app_mod.TrayApp.run_daily_check_if_due
+
+        def __init__(self, age_hours):
+            self.cfg = {"check_on_startup": "due", "symbols": ["A"], "check_interval_hours": 24}
+            self.timer = Timer()
+            self.ran = []
+            self._age_hours = age_hours
+
+        def _results(self):
+            ts = (datetime.now().astimezone() - timedelta(hours=self._age_hours)).isoformat()
+            return {"A": {"checked_at": ts}}
+
+        def run_daily_check(self):
+            self.ran.append(True)
+
+    fresh = FakeTray(23)
+    fresh.run_daily_check_if_due()
+    assert fresh.ran == []
+    assert fresh.timer.started and 0 < fresh.timer.started[0] <= 60 * 60 * 1000
+
+    stale = FakeTray(25)
+    stale.run_daily_check_if_due()
+    assert stale.ran == [True]
+    assert stale.timer.started == []
+
+
 def test_watchdog_delay_accounts_for_fallbacks():
     cfg = {"ai": {"timeout_seconds": 10, "ollama_timeout_seconds": 20, "agy_fallback_models": ["a", "b"]}}
     per_symbol_ms = (10 * 3 + 20 + 60) * 1000
@@ -52,22 +87,6 @@ def test_watchdog_delay_accounts_for_fallbacks():
     assert app_mod._watchdog_delay_ms(cfg, 3) == per_symbol_ms * 3
     assert app_mod._watchdog_delay_ms({}, 1) == 420_000
     assert app_mod._watchdog_delay_ms({"ai": {"timeout_seconds": "bad"}}, 1) == 420_000
-
-
-def test_confirm_buy_requires_three_consecutive_signals():
-    verdict, summary, streak = app_mod._confirm_buy(None, "BUY", "up")
-    assert (verdict, streak) == ("WAIT", 1)
-    assert "1/3" in summary
-
-    verdict, summary, streak = app_mod._confirm_buy({"buy_streak": 1}, "BUY", "up")
-    assert (verdict, streak) == ("WAIT", 2)
-    assert "2/3" in summary
-
-    assert app_mod._confirm_buy({"buy_streak": 2}, "BUY", "up") == ("BUY", "up", 3)
-    assert app_mod._confirm_buy({"buy_streak": 3}, "BUY", "up") == ("BUY", "up", 3)
-    assert app_mod._confirm_buy({"buy_streak": "bad"}, "BUY", "up")[0] == "WAIT"
-    assert app_mod._confirm_buy({"buy_streak": 2}, "WAIT", "mixed") == ("WAIT", "mixed", 0)
-    assert app_mod._confirm_buy({"buy_streak": 2}, "ERROR", "boom") == ("ERROR", "boom", 0)
 
 
 def test_settings_dialog_tolerates_bad_timeouts(qapp):

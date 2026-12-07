@@ -73,6 +73,7 @@ from PyQt6.QtWidgets import (
 from .config import coerce_int, config_path, data_dir, load_config, save_config
 from .gemini import AnalysisCancelled, AnalysisResult, fetch_live_history, query_gemini
 from .logging_setup import log_path, setup_logging
+from .rules import confirm_buy, startup_check
 
 log = logging.getLogger(__name__)
 
@@ -121,23 +122,6 @@ def _watchdog_delay_ms(cfg: dict[str, Any], symbol_count: int) -> int:
     models = ai.get("agy_fallback_models") if isinstance(ai.get("agy_fallback_models"), list) else []
     per_symbol = max(60, timeout * (1 + len(models)) + ollama_timeout + 60)
     return min(86_400_000, max(30_000, max(1, symbol_count) * per_symbol * 1000))
-
-
-BUY_CONFIRMATIONS = 3
-
-
-def _confirm_buy(previous: dict[str, Any] | None, verdict: str, summary: str) -> tuple[str, str, int]:
-    verdict = (verdict or "").upper()
-    if verdict != "BUY":
-        return verdict, summary, 0
-    try:
-        streak = int((previous or {}).get("buy_streak") or 0) + 1
-    except (TypeError, ValueError):
-        streak = 1
-    if streak < BUY_CONFIRMATIONS:
-        prefix = f"BUY signal {streak}/{BUY_CONFIRMATIONS} — waiting for confirmation."
-        return "WAIT", f"{prefix} {summary}".strip(), streak
-    return verdict, summary, BUY_CONFIRMATIONS
 
 
 def _tray_icon_pixmap(state: str, size: int = 64) -> QPixmap:
@@ -1939,42 +1923,11 @@ class TrayApp(QObject):
         self.timer.start(hours * 60 * 60 * 1000)
 
     def run_daily_check_if_due(self) -> None:
-        mode = str(self.cfg.get("check_on_startup") or "due").strip().lower()
-        if mode == "never":
-            self._schedule_next_check()
-            return
-        if mode == "always":
-            self.run_daily_check()
-            return
-        results = self._results()
-        hours = max(1, int(self.cfg.get("check_interval_hours") or 24))
-        now = datetime.now().astimezone()
-        due = False
-        oldest_age_hours = None
-        for symbol in self.cfg.get("symbols", []):
-            ts = (results.get(symbol) or {}).get("checked_at")
-            if not ts:
-                due = True
-                oldest_age_hours = hours
-                break
-            try:
-                last = datetime.fromisoformat(ts)
-                age_hours = max(0.0, (now - last).total_seconds() / 3600)
-            except Exception:
-                due = True
-                oldest_age_hours = hours
-                break
-            if age_hours >= hours:
-                due = True
-                oldest_age_hours = hours
-                break
-            remaining = hours - age_hours
-            oldest_age_hours = remaining if oldest_age_hours is None else min(oldest_age_hours, remaining)
+        due, wait_hours = startup_check(self.cfg, self._results(), datetime.now().astimezone())
         if due:
             self.run_daily_check()
             return
         # Not due yet (e.g. app restarted): schedule next auto-check for the remaining interval.
-        wait_hours = hours if oldest_age_hours is None else max(1 / 60, oldest_age_hours)
         self.timer.start(int(wait_hours * 60 * 60 * 1000))
 
     def run_daily_check(self) -> None:
@@ -2058,7 +2011,7 @@ class TrayApp(QObject):
         if not isinstance(previous, dict):
             previous = {}
         raw_verdict = (result_obj.verdict or "").upper()
-        verdict, summary, buy_streak = _confirm_buy(previous, raw_verdict, result_obj.summary)
+        verdict, summary, buy_streak = confirm_buy(previous, raw_verdict, result_obj.summary)
         if verdict != raw_verdict:
             log.info("%s: %s", result_obj.symbol, summary)
         result_obj.verdict = verdict

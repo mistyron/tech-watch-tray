@@ -10,6 +10,7 @@ flowchart TB
     UI["app.py — PyQt6 tray process<br/>tray menu · QTimer scheduler · dialogs<br/>TerminalPanel (live logs)"]
     WORK["Worker threads<br/>AnalysisWorker · ScreenerWorker"]
     AI["gemini.py<br/>render prompt · run ai.command<br/>parse VERDICT / SUMMARY"]
+    RULES["rules.py<br/>BUY confirmation · startup due"]
     AUTH["agy_auth.py<br/>auth-error detection"]
     FB["Fallback chain<br/>agy models → Ollama + live snapshot"]
     SCR["screener.py<br/>TSX list → yfinance history<br/>SMA/EMA/RSI/MACD score<br/>add-capital gate"]
@@ -26,13 +27,14 @@ flowchart TB
 
     class UI ui
     class WORK worker
-    class AI,AUTH,SCR core
+    class AI,RULES,AUTH,SCR core
     class FB fallback
     class AIEXT,DATAEXT external
     class STATE state
     linkStyle default stroke:#94a3b8,stroke-width:1.5px
 
     UI --> WORK
+    UI --> RULES
     UI --> STATE
     WORK --> AI
     WORK -->|checks + add-capital gate| SCR
@@ -58,6 +60,7 @@ Solid arrows are requests; dashed arrows are responses.
 - **app.py — PyQt6 tray process**: all UI (tray icon/menu, dialogs, TerminalPanel) plus scheduling and result display.
 - **Worker threads**: run AI checks, the add-capital gate, and screener scans off the GUI thread; they have no UI and report back via Qt signals.
 - **gemini.py**: builds the prompt, runs the configured AI command, and parses `VERDICT`/`SUMMARY`.
+- **rules.py**: pure workflow rules: the three-BUY confirmation streak and the startup due-time / next-interval decision.
 - **agy_auth.py**: detects auth errors so the app can report or recover from them.
 - **Fallback chain**: tries other `agy` models, then a local Ollama model using live data.
 - **screener.py**: builds the TSX universe, downloads price history, and scores technicals.
