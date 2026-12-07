@@ -9,6 +9,7 @@ A small Linux tray application for KDE/Plasma that monitors stock/security techn
 - Checks **all configured securities automatically every 24 hours** (configurable) while running, and also supports manual “Check all now”. On startup it checks anything due, or schedules the next auto-check for the remaining interval.
 - Parses a simple `VERDICT`/`SUMMARY` from the response.
 - Shows a desktop notification when a verdict matches your alert set (default: `BUY`).
+- Runs a deterministic add-capital check on the same daily bars: `ADD` only when the long-term trend is intact, RSI is constructive, MACD is positive, price is at or above SMA20, and no falling-knife flags are present (weak/oversold RSI, consecutive down closes, sharp drop from the 20-day high). The latest price and signal are shown in the **Add capital** tab, each row has its own check button, and an ADD notifies at most once per symbol per day.
 - Lets you view the full response per symbol from the tray menu.
 
 ## Architecture
@@ -20,8 +21,8 @@ See [docs/architecture.md](docs/architecture.md) for the component and data-flow
 - Linux KDE/Plasma session with system tray support.
 - Python 3.10+.
 - `PyQt6`.
-- Optional, for the TSX screener and Ollama live-data fallback: `pip install -e '.[screener]'`
-  (numpy, pandas, requests, yfinance, lxml).
+- Optional, for the add-capital check, TSX screener, and Ollama live-data fallback:
+  `pip install -e '.[screener]'` (numpy, pandas, requests, yfinance, lxml).
 - A working **AI command** that can answer a prompt from the CLI. Default config tries:
 
   ```bash
@@ -62,7 +63,7 @@ Important config fields:
   - `VERDICT: BUY|WAIT|HOLD|SELL`
   - `SUMMARY: <one short sentence>`
 - `notify_on`: verdicts that trigger notifications (default: `["BUY"]`).
-- `last_results`: cached latest result per symbol (written automatically).
+- `last_results`: cached latest result per symbol (written automatically); includes the `add_capital` technical gate result.
 
 ## Troubleshooting
 
@@ -108,6 +109,8 @@ Adjust `Exec` if you move the project.
 
 - Normal checks rely on the configured AI command/provider to analyze/report technicals for the symbol you provide; results depend on the provider's available data/tools and may be incomplete or stale. The optional Ollama fallback and TSX screener fetch Yahoo Finance data directly (adjusted prices).
 - The live snapshot tries the bare symbol first, then common Canadian suffixes such as `.TO`, which supports both US and TSX symbols.
+- The add-capital gate uses fixed technical rules on daily Yahoo Finance bars. It is a conservative second opinion, not a prediction, and is unavailable if the optional screener dependencies are missing.
+- If Yahoo moves a security to a new ticker, the app follows Yahoo's ticker-change link automatically, so checks continue under the new Yahoo symbol (for example HURA.TO → URA.TO).
 - Treat output as informational, not financial advice.
 - AI prompts can take time and require network/auth; failures are shown in notifications and stored per symbol.
 - For unattended daily checks, make sure your configured `ai.command` works non-interactively in a terminal.

@@ -12,7 +12,7 @@ flowchart TB
     AI["gemini.py<br/>render prompt · run ai.command<br/>parse VERDICT / SUMMARY"]
     AUTH["agy_auth.py<br/>auth-error detection"]
     FB["Fallback chain<br/>agy models → Ollama + live snapshot"]
-    SCR["screener.py<br/>TSX list → yfinance history<br/>SMA/EMA/RSI/MACD score"]
+    SCR["screener.py<br/>TSX list → yfinance history<br/>SMA/EMA/RSI/MACD score<br/>add-capital gate"]
     AIEXT["AI CLI or Ollama<br/>subprocess / HTTP"]
     DATAEXT["Yahoo Finance · TSX lists<br/>HTTPS"]
     STATE["Local state<br/>config.json (+ last_results)<br/>tech-watch.log · tech-watch.lock"]
@@ -35,7 +35,7 @@ flowchart TB
     UI --> WORK
     UI --> STATE
     WORK --> AI
-    WORK --> SCR
+    WORK -->|checks + add-capital gate| SCR
     AI --> AUTH
     AI --> FB
     AI --> AIEXT
@@ -56,7 +56,7 @@ flowchart TB
 Solid arrows are requests; dashed arrows are responses.
 
 - **app.py — PyQt6 tray process**: all UI (tray icon/menu, dialogs, TerminalPanel) plus scheduling and result display.
-- **Worker threads**: run AI checks and screener scans off the GUI thread; they have no UI and report back via Qt signals.
+- **Worker threads**: run AI checks, the add-capital gate, and screener scans off the GUI thread; they have no UI and report back via Qt signals.
 - **gemini.py**: builds the prompt, runs the configured AI command, and parses `VERDICT`/`SUMMARY`.
 - **agy_auth.py**: detects auth errors so the app can report or recover from them.
 - **Fallback chain**: tries other `agy` models, then a local Ollama model using live data.
@@ -83,7 +83,19 @@ Solid arrows are requests; dashed arrows are responses.
    `BUY signal n/3` summary. Results are written to `last_results` (including
    `raw_verdict` and `buy_streak`) and shown in the tray, details dialog and
    notification when the confirmed verdict is in `notify_on`.
+5. After the AI result (successful or not), the worker downloads daily bars via
+   `gemini.fetch_live_history()` and runs `screener.evaluate_add_capital()`.
+   ADD requires price above a rising SMA200, RSI 40–70, positive MACD
+   histogram, price at or above SMA20, and no falling-knife flag (three or more
+   down closes or a drop of 12%+ from the 20-day high). The result is stored in
+   `last_results[symbol].add_capital` and shown in the **Add capital** tab.
+   ADD notifications are sent at most once per symbol/day; gate failures never
+   block the AI result. If Yahoo has moved a symbol to a new ticker, the
+   download prefers a candidate with enough bars and otherwise follows Yahoo's
+   `prevTicker` link to the new symbol.
 
 The screener is independent of the AI path: it scrapes the TSX constituent
 list, downloads daily history in batches with `yfinance`, computes SMA/EMA/RSI/
 MACD-based scores in `analyze_history()`, and returns hits sorted by score.
+`evaluate_add_capital()` reuses the same indicators for a single held symbol and
+is also called from the regular check worker.
