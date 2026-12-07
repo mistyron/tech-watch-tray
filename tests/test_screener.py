@@ -1,4 +1,5 @@
 import math
+import threading
 
 import numpy as np
 import pandas as pd
@@ -271,6 +272,50 @@ def test_analyze_history_minimum_bars_does_not_crash():
     assert hit.risk_label in {"Low", "Medium", "High", "Very High"}
 
 
+def _gate_df(close):
+    idx = pd.date_range("2024-01-01", periods=len(close), freq="B")
+    return pd.DataFrame({"Close": close, "Volume": np.full(len(close), 1e6)}, index=idx)
+
+
+def test_evaluate_add_capital_allows_healthy_uptrend():
+    close = 100 * np.exp(np.cumsum(np.random.default_rng(0).normal(0.002, 0.01, 260)))
+    res = screener.evaluate_add_capital("X.TO", _gate_df(close))
+    assert res is not None
+    assert res.verdict == "ADD"
+    assert res.price == round(float(close[-1]), 4)
+    assert res.metrics["trend"] == "up"
+    assert res.to_dict()["reasons"] == res.reasons
+
+
+def test_evaluate_add_capital_blocks_downtrend():
+    res = screener.evaluate_add_capital("X.TO", _gate_df(np.linspace(200, 100, 260)))
+    assert res is not None
+    assert res.verdict == "WAIT"
+    assert any("SMA200" in r or "downtrend" in r for r in res.reasons)
+
+
+def test_evaluate_add_capital_blocks_falling_knife():
+    close = np.linspace(100, 160, 260)
+    close[-4:] = close[-5] * np.array([0.98, 0.96, 0.94, 0.92])
+    res = screener.evaluate_add_capital("X.TO", _gate_df(close))
+    assert res is not None
+    assert res.verdict == "WAIT"
+    assert any("down closes" in r for r in res.reasons)
+
+
+def test_evaluate_add_capital_blocks_overbought():
+    res = screener.evaluate_add_capital("X.TO", _gate_df(100 + 0.2 * np.arange(260)))
+    assert res is not None
+    assert res.verdict == "WAIT"
+    assert any("overbought" in r for r in res.reasons)
+
+
+def test_evaluate_add_capital_requires_history():
+    assert screener.evaluate_add_capital("X.TO", pd.DataFrame()) is None
+    assert screener.evaluate_add_capital("X.TO", None) is None
+    assert screener.evaluate_add_capital("X.TO", _gate_df(np.linspace(10, 12, 59))) is None
+
+
 def test_screen_symbols_handles_download_failure(monkeypatch):
     class BadYF:
         def download(self, *a, **k):
@@ -279,3 +324,34 @@ def test_screen_symbols_handles_download_failure(monkeypatch):
     monkeypatch.setattr(screener, "yf", BadYF())
     monkeypatch.setattr(screener.time, "sleep", lambda *_: None)
     assert screener.screen_symbols([{"symbol": "X.TO", "name": "X"}], min_score=0) == []
+
+
+def test_evaluate_add_capital_blocks_flat_sma200():
+    res = screener.evaluate_add_capital("X.TO", _gate_df(np.full(260, 100.0)))
+    assert res is not None
+    assert res.verdict == "WAIT"
+    assert any("SMA200 is not rising" in r for r in res.reasons)
+
+
+def test_screen_symbols_stops_between_batches_after_cancel(monkeypatch):
+    cancel = threading.Event()
+    calls = []
+    df = pd.DataFrame(
+        {"Close": np.linspace(100, 120, 260), "Volume": np.full(260, 1e6)}
+    )
+
+    class FakeYF:
+        def download(self, tickers, **kwargs):
+            calls.append(tickers)
+            cancel.set()
+            return df
+
+    monkeypatch.setattr(screener, "yf", FakeYF())
+    monkeypatch.setattr(screener.time, "sleep", lambda *_: None)
+    screener.screen_symbols(
+        [{"symbol": "X.TO", "name": "X"}, {"symbol": "Y.TO", "name": "Y"}],
+        batch_size=1,
+        min_score=0,
+        cancel=cancel,
+    )
+    assert calls == ["X.TO"]

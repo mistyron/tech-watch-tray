@@ -49,6 +49,28 @@ class ScreenHit:
         }
 
 
+@dataclass
+class AddCapitalResult:
+    symbol: str
+    price: float | None
+    change_pct: float | None
+    verdict: str
+    reasons: list[str]
+    metrics: dict[str, Any]
+    checked_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "price": self.price,
+            "change_pct": self.change_pct,
+            "verdict": self.verdict,
+            "reasons": self.reasons,
+            "metrics": self.metrics,
+            "checked_at": self.checked_at,
+        }
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
@@ -344,6 +366,137 @@ def analyze_history(symbol: str, name: str, df: pd.DataFrame) -> ScreenHit | Non
     return ScreenHit(symbol, name or symbol, score, verdict, round(price, 4), None if change_pct is None else round(change_pct, 2), dividend_yield_pct, risk, risk_label, reasons, metrics, _now_iso())
 
 
+ADD_RSI_MIN = 40.0
+ADD_RSI_MAX = 70.0
+ADD_DRAWDOWN_MAX_PCT = 12.0
+ADD_DOWN_DAYS_MAX = 2
+
+
+def evaluate_add_capital(symbol: str, df: pd.DataFrame) -> AddCapitalResult | None:
+    """Conservative add-capital gate: ADD only when trend and momentum agree."""
+    if df is None or df.empty or "Close" not in df:
+        return None
+    d = df.dropna(subset=["Close"]).copy()
+    if len(d) < 60:
+        return None
+    close = d["Close"].astype(float)
+    vol = d["Volume"].astype(float) if "Volume" in d else pd.Series(np.nan, index=d.index)
+    price = float(close.iloc[-1])
+    prev = float(close.iloc[-2]) if len(close) > 1 else price
+    change_pct = ((price / prev) - 1) * 100 if prev else None
+
+    sma20 = _sma(close, 20).iloc[-1]
+    sma50 = _sma(close, 50).iloc[-1]
+    sma200_series = _sma(close, 200).dropna()
+    sma200 = sma200_series.iloc[-1] if len(sma200_series) else float("nan")
+    rsi = _rsi(close, 14).iloc[-1]
+    _ml, _ms, macd_hist = _macd(close)
+    mh = macd_hist.iloc[-1]
+    vol20 = _sma(vol.fillna(0), 20).iloc[-1]
+    v = vol.iloc[-1]
+    hi20 = float(close.tail(20).max())
+    drawdown20_pct = ((price / hi20) - 1) * 100 if hi20 else 0.0
+
+    down_days = 0
+    for i in range(len(close) - 1, 0, -1):
+        if close.iloc[i] < close.iloc[i - 1]:
+            down_days += 1
+        else:
+            break
+
+    blockers: list[str] = []
+    positives: list[str] = []
+
+    if len(sma200_series) >= 21:
+        sma200_rising = float(sma200_series.iloc[-1]) > float(sma200_series.iloc[-21])
+    elif len(sma200_series) >= 2:
+        sma200_rising = float(sma200_series.iloc[-1]) > float(sma200_series.iloc[0])
+    else:
+        sma200_rising = False
+
+    if pd.isna(sma200) or pd.isna(sma50):
+        blockers.append("not enough history to confirm the long-term trend")
+    elif price < sma200:
+        blockers.append(f"price below SMA200 ({sma200:.2f}) - long-term downtrend")
+    elif sma50 < sma200:
+        blockers.append("SMA50 below SMA200 - trend not repaired")
+    elif not sma200_rising:
+        blockers.append("SMA200 is not rising - long-term trend has stalled")
+    else:
+        positives.append("uptrend intact (price above a rising SMA200, SMA50 above SMA200)")
+
+    if pd.isna(rsi):
+        blockers.append("RSI unavailable")
+    elif rsi < 30:
+        blockers.append(f"RSI {rsi:.0f} oversold - possible falling knife")
+    elif rsi < ADD_RSI_MIN:
+        blockers.append(f"RSI {rsi:.0f} weak - wait for recovery")
+    elif rsi > ADD_RSI_MAX:
+        blockers.append(f"RSI {rsi:.0f} overbought - wait for a pullback")
+    else:
+        positives.append(f"RSI {rsi:.0f} constructive")
+
+    if pd.isna(mh):
+        blockers.append("MACD unavailable")
+    elif mh <= 0:
+        blockers.append("MACD histogram negative")
+    else:
+        positives.append("MACD momentum positive")
+
+    if pd.isna(sma20):
+        blockers.append("SMA20 unavailable")
+    elif price < sma20:
+        blockers.append(f"price below SMA20 ({sma20:.2f}) - short-term weakness")
+    else:
+        positives.append("price at or above SMA20")
+
+    if down_days > ADD_DOWN_DAYS_MAX:
+        blockers.append(f"{down_days} consecutive down closes - still falling")
+    if drawdown20_pct <= -ADD_DRAWDOWN_MAX_PCT:
+        blockers.append(f"{drawdown20_pct:.1f}% below 20-day high - sharp drop")
+
+    if (
+        pd.notna(v)
+        and pd.notna(vol20)
+        and vol20 > 0
+        and v >= vol20 * 1.2
+        and change_pct is not None
+        and change_pct > 0
+    ):
+        positives.append(f"above-average volume ({v / vol20:.1f}x 20d avg) on up day")
+
+    verdict = "WAIT" if blockers else "ADD"
+    reasons = blockers + positives if blockers else positives
+    if pd.isna(sma200) or pd.isna(sma50):
+        trend = "unknown"
+    elif price > sma200:
+        trend = "up" if sma50 > sma200 else "weak"
+    else:
+        trend = "down"
+    metrics = {
+        "close": round(price, 4),
+        "rsi14": None if pd.isna(rsi) else round(float(rsi), 2),
+        "sma20": None if pd.isna(sma20) else round(float(sma20), 4),
+        "sma50": None if pd.isna(sma50) else round(float(sma50), 4),
+        "sma200": None if pd.isna(sma200) else round(float(sma200), 4),
+        "macd_hist": None if pd.isna(mh) else round(float(mh), 6),
+        "drawdown20_pct": round(drawdown20_pct, 1),
+        "down_days": down_days,
+        "volume": None if pd.isna(v) else float(v),
+        "volume20": None if pd.isna(vol20) else float(vol20),
+        "trend": trend,
+    }
+    return AddCapitalResult(
+        symbol,
+        round(price, 4),
+        None if change_pct is None else round(change_pct, 2),
+        verdict,
+        reasons,
+        metrics,
+        _now_iso(),
+    )
+
+
 def screen_symbols(
     symbols: list[dict[str, str]],
     min_score: int = 55,
@@ -351,6 +504,7 @@ def screen_symbols(
     period: str = "14mo",
     progress_cb=None,
     errors: list[str] | None = None,
+    cancel=None,
 ) -> list[ScreenHit]:
     if yf is None:
         raise RuntimeError("yfinance is required for TSX screening")
@@ -358,6 +512,8 @@ def screen_symbols(
     total = len(symbols)
     done = 0
     for batch in _chunks(symbols, max(1, batch_size)):
+        if cancel is not None and cancel.is_set():
+            break
         tickers = " ".join(s["symbol"] for s in batch)
         try:
             data = yf.download(tickers, period=period, interval="1d", group_by="ticker", auto_adjust=True, progress=False, threads=True, actions=True)
