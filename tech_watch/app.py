@@ -1,3 +1,4 @@
+import copy
 import logging
 import os
 import shlex
@@ -70,7 +71,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .config import coerce_int, config_path, data_dir, load_config, save_config
-from .gemini import AnalysisCancelled, AnalysisResult, query_gemini
+from .gemini import AnalysisCancelled, AnalysisResult, fetch_live_history, query_gemini
 from .logging_setup import log_path, setup_logging
 
 log = logging.getLogger(__name__)
@@ -86,6 +87,18 @@ def _fmt_time(ts: str | None) -> str:
         return dt.strftime("%Y-%m-%d %H:%M")
     except Exception:
         return ts
+
+
+def _add_capital_text(gate: dict[str, Any]) -> str:
+    price = gate.get("price")
+    chg = gate.get("change_pct")
+    head = "Technicals allow adding capital"
+    if isinstance(price, (int, float)):
+        head += f" @ {price:,.2f}"
+    if isinstance(chg, (int, float)):
+        head += f" ({chg:+.2f}%)"
+    reasons = gate.get("reasons") if isinstance(gate.get("reasons"), list) else []
+    return "\n".join([head] + [f"- {r}" for r in reasons[:3]])
 
 
 def _fmt_elapsed(started_at: datetime | None, now: datetime | None = None) -> str:
@@ -369,12 +382,28 @@ class AnalysisWorker(threading.Thread):
     def __init__(self, symbols: list[str], cfg: dict[str, Any], signals: WorkerSignals):
         super().__init__(daemon=True)
         self.symbols = list(symbols)
-        self.cfg = dict(cfg)
+        self.cfg = copy.deepcopy(cfg)
         self.signals = signals
         self._cancel = threading.Event()
 
     def cancel(self) -> None:
         self._cancel.set()
+
+    @staticmethod
+    def _assess_add_capital(symbol: str) -> dict[str, Any]:
+        try:
+            from .screener import evaluate_add_capital
+
+            df, _ysym, err = fetch_live_history(symbol)
+            if err or df is None:
+                return {"error": err or "No live data returned."}
+            gate = evaluate_add_capital(symbol, df)
+            if gate is None:
+                return {"error": "Not enough daily history for a technical signal."}
+            return gate.to_dict()
+        except Exception as e:
+            log.warning("Technical add-capital check failed for %s: %s", symbol, e)
+            return {"error": str(e)}
 
     def run(self) -> None:
         def progress(detail: str, sym: str = "") -> None:
@@ -401,7 +430,11 @@ class AnalysisWorker(threading.Thread):
                         str(e),
                         checked_at,
                     )
+                if self._cancel.is_set():
+                    break
                 if isinstance(result, AnalysisResult):
+                    progress("checking price/technicals", symbol)
+                    result.add_capital = self._assess_add_capital(symbol)
                     if result.ok:
                         log.info("Check completed for %s: %s", symbol, result.verdict)
                     else:
@@ -427,6 +460,10 @@ class ScreenerWorker(threading.Thread):
         self.min_score = min_score
         self.limit = limit
         self.signals = signals
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
 
     def run(self) -> None:
         try:
@@ -435,17 +472,27 @@ class ScreenerWorker(threading.Thread):
             universe = get_universe(self.mode, limit=self.limit)
             min_score = self.min_score
             errors: list[str] = []
+            scanned = 0
+
+            def progress(done: int, total: int, symbol: str) -> None:
+                nonlocal scanned
+                scanned = done
+                self.signals.progress.emit(done, total, symbol)
+
             hits = screen_symbols(
                 universe,
                 min_score=1,
-                progress_cb=lambda d, t, s: self.signals.progress.emit(d, t, s),
+                progress_cb=progress,
                 errors=errors,
+                cancel=self._cancel,
             )
             filtered = [h for h in hits if h.score >= min_score]
+            cancelled = self._cancel.is_set()
             self.signals.done.emit({
                 "hits": [h.to_dict() for h in filtered],
                 "top": [h.to_dict() for h in hits[:15]],
-                "scanned": len(universe),
+                "scanned": scanned if cancelled else len(universe),
+                "cancelled": cancelled,
                 "mode": self.mode,
                 "min_score": min_score,
                 "errors": errors[:20],
@@ -582,6 +629,35 @@ class DetailsDialog(QDialog):
         self.overview_table.cellDoubleClicked.connect(self._open_symbol_from_overview)
         self.tabs.addTab(self.overview_table, "Overview")
 
+        add_page = QWidget()
+        add_layout = QVBoxLayout(add_page)
+        add_hint = QLabel(
+            "Daily Yahoo Finance technicals. ADD requires an intact uptrend, constructive RSI, "
+            "positive MACD, price at or above SMA20, and no falling-knife flags. Informational only."
+        )
+        add_hint.setWordWrap(True)
+        add_hint.setStyleSheet("QLabel { padding: 4px 6px; color: palette(mid); }")
+        add_layout.addWidget(add_hint)
+        self.add_table = QTableWidget(0, 10)
+        self.add_table.setHorizontalHeaderLabels(
+            ["Check", "Symbol", "Price", "Chg %", "Add?", "Trend", "RSI", "MACD", "Checked", "Why"]
+        )
+        self.add_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.add_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.add_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.add_table.verticalHeader().setVisible(False)
+        self.add_table.setWordWrap(False)
+        self.add_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.add_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        add_header = self.add_table.horizontalHeader()
+        add_header.setStretchLastSection(False)
+        for col in range(9):
+            add_header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        add_header.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        self.add_table.cellDoubleClicked.connect(self._open_symbol_from_add_capital)
+        add_layout.addWidget(self.add_table, 1)
+        self.tabs.addTab(add_page, "Add capital")
+
         symbol_page = QWidget()
         symbol_layout = QVBoxLayout(symbol_page)
         nav = QHBoxLayout()
@@ -642,7 +718,7 @@ class DetailsDialog(QDialog):
         self._status_timer.timeout.connect(self._tick_status)
         self.finished.connect(lambda _: self._status_timer.stop())
 
-        self._log_emitter = LogEmitter()
+        self._log_emitter = LogEmitter(self)
         self._log_emitter.message.connect(self.terminal.append_log)
         self._log_handler = QtLogHandler(self._log_emitter)
         self._log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
@@ -661,7 +737,7 @@ class DetailsDialog(QDialog):
         self._refresh_overview()
         if current_symbol and current_symbol in self.symbols:
             self.symbol_box.setCurrentText(current_symbol)
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentIndex(2)
         elif self.symbols:
             self._load_symbol(self.symbols[0])
 
@@ -693,9 +769,12 @@ class DetailsDialog(QDialog):
         overview_act = view_menu.addAction("&Overview")
         overview_act.setShortcut(QKeySequence("Ctrl+1"))
         overview_act.triggered.connect(lambda: self.tabs.setCurrentIndex(0))
+        add_act = view_menu.addAction("Add &capital")
+        add_act.setShortcut(QKeySequence("Ctrl+2"))
+        add_act.triggered.connect(lambda: self.tabs.setCurrentIndex(1))
         details_act = view_menu.addAction("Security &details")
-        details_act.setShortcut(QKeySequence("Ctrl+2"))
-        details_act.triggered.connect(lambda: self.tabs.setCurrentIndex(1))
+        details_act.setShortcut(QKeySequence("Ctrl+3"))
+        details_act.triggered.connect(lambda: self.tabs.setCurrentIndex(2))
         view_menu.addSeparator()
         self._terminal_action = view_menu.addAction("&Terminal panel")
         self._terminal_action.setCheckable(True)
@@ -857,6 +936,13 @@ class DetailsDialog(QDialog):
         self._log_handler.close()
 
     def _cleanup_terminal(self, *_args: Any) -> None:
+        if getattr(self, "_cleaned", False):
+            return
+        self._cleaned = True
+        try:
+            self._log_emitter.message.disconnect(self.terminal.append_log)
+        except (TypeError, RuntimeError):
+            pass
         self._save_ui_settings()
         self.terminal.shutdown()
         self._detach_log_handler()
@@ -901,7 +987,7 @@ class DetailsDialog(QDialog):
             self.response_box.setPlainText("")
         self._update_status_bar()
         if symbol:
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentIndex(2)
 
     def _fmt_time(self, ts: str | None) -> str:
         if not ts:
@@ -1089,6 +1175,97 @@ class DetailsDialog(QDialog):
                 summary_item.setToolTip(summary if summary else "")
         finally:
             self.overview_table.setUpdatesEnabled(True)
+        self._refresh_add_capital()
+
+    def _refresh_add_capital(self) -> None:
+        results = self.cfg.get("last_results") if isinstance(self.cfg.get("last_results"), dict) else {}
+        table = self.add_table
+        can_update_in_place = (
+            table.rowCount() == len(self.symbols)
+            and all(
+                table.item(i, 1) is not None
+                and table.item(i, 1).text() == sym
+                for i, sym in enumerate(self.symbols)
+            )
+        )
+        table.setUpdatesEnabled(False)
+        try:
+            if not can_update_in_place:
+                table.setRowCount(0)
+            for row, symbol in enumerate(self.symbols):
+                data = results.get(symbol) or {}
+                gate = data.get("add_capital") if isinstance(data.get("add_capital"), dict) else {}
+                metrics = gate.get("metrics") if isinstance(gate.get("metrics"), dict) else {}
+                error = str(gate.get("error") or "")
+                verdict = str(gate.get("verdict") or "").upper()
+                reasons = gate.get("reasons") if isinstance(gate.get("reasons"), list) else []
+                why = str(reasons[0]) if reasons else error or ("No technical check yet." if not gate else "")
+
+                price = gate.get("price")
+                price_s = f"{price:,.2f}" if isinstance(price, (int, float)) else "—"
+                chg = gate.get("change_pct")
+                chg_s = f"{chg:+.2f}%" if isinstance(chg, (int, float)) else "—"
+                trend_raw = str(metrics.get("trend") or "").lower()
+                trend_s = {"up": "Up", "weak": "Weak", "down": "Down"}.get(trend_raw, "—")
+                rsi = metrics.get("rsi14")
+                rsi_s = f"{rsi:.1f}" if isinstance(rsi, (int, float)) else "—"
+                mh = metrics.get("macd_hist")
+                macd_s = "—" if not isinstance(mh, (int, float)) else ("Positive" if mh > 0 else "Negative")
+                add_s = verdict if verdict in {"ADD", "WAIT"} else "—"
+                checked_s = self._fmt_time(gate.get("checked_at")) if gate else "never"
+                status = self.check_status.get(symbol)
+                if status in {"pending", "queued"}:
+                    add_s = "QUEUED" if status == "queued" else "PENDING"
+                elif status:
+                    add_s = "UPDATING…"
+
+                if not can_update_in_place:
+                    table.insertRow(row)
+                    check_btn = QPushButton()
+                    check_btn.setFixedSize(26, 26)
+                    check_btn.setIcon(self._check_icon)
+                    check_btn.setIconSize(QSize(16, 16))
+                    check_btn.setFlat(True)
+                    check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    check_btn.clicked.connect(lambda _checked=False, s=symbol: self._check_symbol(s))
+                    table.setCellWidget(row, 0, check_btn)
+                    for col in range(1, 10):
+                        table.setItem(row, col, QTableWidgetItem())
+                else:
+                    check_btn = table.cellWidget(row, 0)
+
+                if check_btn is not None:
+                    check_btn.setEnabled(status is None)
+                    check_btn.setToolTip(
+                        f"Check technicals for {symbol}"
+                        if status is None
+                        else f"Check already in progress for {symbol}"
+                    )
+
+                values = [symbol, price_s, chg_s, add_s, trend_s, rsi_s, macd_s, checked_s, why]
+                for col, text in enumerate(values, start=1):
+                    item = table.item(row, col)
+                    if item is None:
+                        item = QTableWidgetItem()
+                        table.setItem(row, col, item)
+                    item.setText(text)
+                    item.setFont(table.font())
+                    item.setData(Qt.ItemDataRole.ForegroundRole, None)
+                    item.setToolTip("\n".join(str(r) for r in reasons) if reasons else error)
+                sym_item = table.item(row, 1)
+                if status:
+                    italic_font = table.font()
+                    italic_font.setItalic(True)
+                    sym_item.setFont(italic_font)
+                add_item = table.item(row, 4)
+                if add_s == "ADD":
+                    add_item.setForeground(Qt.GlobalColor.darkGreen)
+                elif add_s == "WAIT":
+                    add_item.setForeground(Qt.GlobalColor.darkYellow)
+                else:
+                    add_item.setForeground(Qt.GlobalColor.gray)
+        finally:
+            table.setUpdatesEnabled(True)
 
     def _check_symbol(self, symbol: str) -> None:
         if symbol in self.check_status:
@@ -1103,7 +1280,16 @@ class DetailsDialog(QDialog):
         symbol = item.text().strip().upper()
         if symbol:
             self.symbol_box.setCurrentText(symbol)
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentIndex(2)
+
+    def _open_symbol_from_add_capital(self, row: int, _col: int) -> None:
+        item = self.add_table.item(row, 1)
+        if not item:
+            return
+        symbol = item.text().strip().upper()
+        if symbol:
+            self.symbol_box.setCurrentText(symbol)
+            self.tabs.setCurrentIndex(2)
 
     def _load_symbol(self, symbol: str) -> None:
         symbol = (symbol or "").strip().upper()
@@ -1118,9 +1304,20 @@ class DetailsDialog(QDialog):
         checked = self._fmt_time(data.get("checked_at"))
         error = data.get("error") or ""
         full = data.get("full_text") or ""
+        gate = data.get("add_capital") if isinstance(data.get("add_capital"), dict) else {}
+        add_text = ""
+        if gate.get("error"):
+            add_text = f"Add capital: unavailable ({gate['error']})\n"
+        elif gate.get("verdict"):
+            price = gate.get("price")
+            add_text = f"Add capital: {gate['verdict']}"
+            if isinstance(price, (int, float)):
+                add_text += f" @ {price:,.2f}"
+            add_text += "\n"
         text = (
             f"Symbol: {symbol}\n"
             f"Verdict: {verdict}\n"
+            f"{add_text}"
             f"Checked: {checked}\n\n"
             f"Summary:\n{summary}\n"
         )
@@ -1267,7 +1464,15 @@ class SettingsDialog(QDialog):
         self.accept()
 
     def result_config(self) -> dict[str, Any]:
-        return self._cfg
+        ai = self._cfg.get("ai") if isinstance(self._cfg.get("ai"), dict) else {}
+        return {
+            "symbols": list(self._cfg.get("symbols") or []),
+            "check_interval_hours": self._cfg.get("check_interval_hours"),
+            "check_on_startup": self._cfg.get("check_on_startup"),
+            "notify_on": list(self._cfg.get("notify_on") or []),
+            "query_template": self._cfg.get("query_template"),
+            "ai": copy.deepcopy(ai),
+        }
 
 
 class ScreenerDialog(QDialog):
@@ -1277,7 +1482,9 @@ class ScreenerDialog(QDialog):
         self.setWindowTitle("Tech Watch Tray - TSX Screener")
         self.resize(980, 620)
         self._thread: ScreenerWorker | None = None
+        self._signals: ScreenerSignals | None = None
         self._hits: list[dict[str, Any]] = []
+        self._closing = False
 
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
@@ -1301,6 +1508,9 @@ class ScreenerDialog(QDialog):
         controls.addWidget(self.limit)
         self.run_btn = QPushButton("Scan")
         controls.addWidget(self.run_btn)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setEnabled(False)
+        controls.addWidget(self.cancel_btn)
         controls.addStretch(1)
         layout.addLayout(controls)
 
@@ -1333,11 +1543,14 @@ class ScreenerDialog(QDialog):
         layout.addWidget(buttons)
 
         self.run_btn.clicked.connect(self.start_scan)
+        self.cancel_btn.clicked.connect(self._cancel_scan)
 
     def start_scan(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        self._closing = False
         self.run_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
         self._hits = []
         self.table.setRowCount(0)
         self.progress.setValue(0)
@@ -1346,6 +1559,7 @@ class ScreenerDialog(QDialog):
         signals.progress.connect(self.on_progress)
         signals.done.connect(self.on_done)
         signals.error.connect(self.on_error)
+        self._signals = signals
         self._thread = ScreenerWorker(self.mode.currentData(), int(self.min_score.value()), int(self.limit.value()), signals)
         self._thread.start()
 
@@ -1355,7 +1569,11 @@ class ScreenerDialog(QDialog):
         self.status.setText(f"Scanning {done}/{total}: {symbol}")
 
     def on_done(self, payload: object) -> None:
+        if self._closing:
+            return
+        self._thread = None
         self.run_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
         self.progress.setValue(100)
         if not isinstance(payload, dict):
             self.status.setText("Scan finished.")
@@ -1363,10 +1581,13 @@ class ScreenerDialog(QDialog):
         self._hits = payload.get("hits") or []
         top = payload.get("top") or []
         scanned = payload.get("scanned") or 0
+        cancelled = bool(payload.get("cancelled"))
         min_score = payload.get("min_score") or self.min_score.value()
         errors = payload.get("errors") or []
         show = self._hits if self._hits else top
-        if self._hits:
+        if cancelled:
+            text = f"Scan cancelled after {scanned} symbols."
+        elif self._hits:
             text = f"Scanned {scanned} symbols. Found {len(self._hits)} match(es) with score >= {min_score}."
         else:
             text = f"Scanned {scanned} symbols. No symbols met score >= {min_score}; showing top {len(show)} by technical score (market may have few strong setups now)."
@@ -1415,10 +1636,48 @@ class ScreenerDialog(QDialog):
                 self.table.setItem(row, col, item)
 
     def on_error(self, msg: str) -> None:
+        if self._closing:
+            return
+        self._thread = None
         self.run_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
         self.progress.setValue(0)
         self.status.setText(f"Scan failed: {msg}")
         QMessageBox.warning(self, "Tech Watch Tray - TSX Screener", msg)
+
+    def _cancel_scan(self) -> None:
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.cancel()
+            self.status.setText("Cancelling scan…")
+        self.cancel_btn.setEnabled(False)
+
+    def _detach_signals(self) -> None:
+        signals = self._signals
+        if signals is None:
+            return
+        for signal, slot in (
+            (signals.progress, self.on_progress),
+            (signals.done, self.on_done),
+            (signals.error, self.on_error),
+        ):
+            try:
+                signal.disconnect(slot)
+            except (TypeError, RuntimeError):
+                pass
+        self._signals = None
+
+    def reject(self) -> None:
+        self._closing = True
+        self._cancel_scan()
+        self._detach_signals()
+        super().reject()
+
+    def closeEvent(self, event: Any) -> None:
+        self._closing = True
+        self._cancel_scan()
+        self._detach_signals()
+        super().closeEvent(event)
 
 
 class TrayApp(QObject):
@@ -1668,7 +1927,7 @@ class TrayApp(QObject):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             dlg = self._details_dialog
             if dlg is not None and dlg.isVisible():
-                dlg.hide()
+                dlg.close()
                 return
             if not self.cfg.get("symbols"):
                 self.manage_symbols()
@@ -1820,11 +2079,20 @@ class TrayApp(QObject):
         verdict = (result_obj.verdict or "").upper()
         notify_key = f"{result_obj.symbol}:{verdict}:{result_obj.checked_at[:10]}"
         first_alert = verdict in notify_on and self._last_notified.get(result_obj.symbol) != notify_key
+        gate = result_obj.add_capital if isinstance(result_obj.add_capital, dict) else {}
+        gate_verdict = str(gate.get("verdict") or "").upper()
+        gate_key = f"{result_obj.symbol}:add-capital"
+        gate_notify_key = f"{result_obj.checked_at[:10]}:{gate_verdict}"
+        gate_alert = gate_verdict == "ADD" and self._last_notified.get(gate_key) != gate_notify_key
         if result_obj.ok and first_alert:
             self._last_notified[result_obj.symbol] = notify_key
+            message = f"Verdict: {verdict}\n{result_obj.summary}"
+            if gate_alert:
+                self._last_notified[gate_key] = gate_notify_key
+                message += "\n\n" + _add_capital_text(gate)
             self.tray.showMessage(
                 f"Tech Watch Tray: {result_obj.symbol}",
-                f"Verdict: {verdict}\n{result_obj.summary}",
+                message,
                 QSystemTrayIcon.MessageIcon.Warning if verdict == "BUY" else QSystemTrayIcon.MessageIcon.Information,
                 15000,
             )
@@ -1836,6 +2104,14 @@ class TrayApp(QObject):
                 f"Tech Watch Tray: {result_obj.symbol}",
                 f"Check failed: {msg}",
                 QSystemTrayIcon.MessageIcon.Critical,
+                15000,
+            )
+        elif gate_alert:
+            self._last_notified[gate_key] = gate_notify_key
+            self.tray.showMessage(
+                f"Tech Watch Tray: {result_obj.symbol}",
+                _add_capital_text(gate),
+                QSystemTrayIcon.MessageIcon.Information,
                 15000,
             )
 
@@ -1953,16 +2229,20 @@ class TrayApp(QObject):
             dlg.activateWindow()
             return
         self.cfg = load_config()
-        dlg = SettingsDialog(self.cfg, None)
+        dlg = SettingsDialog(copy.deepcopy(self.cfg), None)
         self._settings_dialog = dlg
 
         def _finished(code: int) -> None:
             self._settings_dialog = None
             if code == QDialog.DialogCode.Accepted:
-                self.cfg = dlg.result_config()
+                # Merge only editable fields so results/geometry written while
+                # the dialog was open are not lost.
+                self.cfg.update(dlg.result_config())
                 saved = self._save()
                 self._apply_timer()
                 self._rebuild_menu()
+                self._refresh_details_data()
+                self._sync_details_status()
                 if saved:
                     self.tray.showMessage(
                         "Tech Watch Tray",

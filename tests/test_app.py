@@ -20,6 +20,12 @@ def qapp():
     yield app
 
 
+@pytest.fixture(autouse=True)
+def _no_live_history(monkeypatch):
+    # Keep background workers offline; tests that need bars override this.
+    monkeypatch.setattr(app_mod, "fetch_live_history", lambda symbol: (None, "", "live data disabled in test"))
+
+
 def test_fmt_time_none():
     assert app_mod._fmt_time(None) == "never"
     assert app_mod._fmt_time("") == "never"
@@ -198,8 +204,10 @@ def test_details_dialog_menu_bar_invokes_tray_actions(qapp, monkeypatch):
     actions["Cancel check"].trigger()
     assert calls[-1] == "cancel"
 
-    actions["Security details"].trigger()
+    actions["Add capital"].trigger()
     assert dlg.tabs.currentIndex() == 1
+    actions["Security details"].trigger()
+    assert dlg.tabs.currentIndex() == 2
     actions["Overview"].trigger()
     assert dlg.tabs.currentIndex() == 0
     dlg.close()
@@ -523,7 +531,7 @@ def test_details_dialog_overview_double_click_opens_symbol(qapp):
     dlg = app_mod.DetailsDialog({"symbols": ["A.TO", "B.TO"], "last_results": {}})
     dlg._open_symbol_from_overview(1, 1)
     assert dlg.symbol_box.currentText() == "B.TO"
-    assert dlg.tabs.currentIndex() == 1
+    assert dlg.tabs.currentIndex() == 2
     tabs = dlg.detail_tabs.count()
     assert tabs == 2
     dlg.close()
@@ -733,6 +741,72 @@ def test_manage_symbols_saves_and_refreshes(monkeypatch):
     assert tray.calls == ["save", "timer", "menu", "data", "sync"]
 
 
+def test_show_settings_refreshes_open_details(monkeypatch):
+    cfg = {"symbols": ["A.TO"], "last_results": {"A.TO": {"verdict": "BUY"}}}
+    created = []
+
+    class FakeSignal:
+        def __init__(self):
+            self.callbacks = []
+
+        def connect(self, callback):
+            self.callbacks.append(callback)
+
+    class FakeDialog:
+        def __init__(self, dialog_cfg, parent=None):
+            self.cfg = dialog_cfg
+            self.finished = FakeSignal()
+            created.append(self)
+
+        def result_config(self):
+            return {"symbols": ["A.TO", "B.TO"]}
+
+        def show(self):
+            pass
+
+        def raise_(self):
+            pass
+
+        def activateWindow(self):
+            pass
+
+    class FakeTray:
+        show_settings = app_mod.TrayApp.show_settings
+
+        def __init__(self):
+            self.cfg = cfg
+            self._settings_dialog = None
+            self.calls = []
+            self.tray = type("T", (), {"showMessage": lambda *a: None})()
+
+        def _save(self):
+            self.calls.append("save")
+            return True
+
+        def _apply_timer(self):
+            self.calls.append("timer")
+
+        def _rebuild_menu(self):
+            self.calls.append("menu")
+
+        def _refresh_details_data(self):
+            self.calls.append("data")
+
+        def _sync_details_status(self):
+            self.calls.append("sync")
+
+    monkeypatch.setattr(app_mod, "load_config", lambda: cfg)
+    monkeypatch.setattr(app_mod, "SettingsDialog", FakeDialog)
+
+    tray = FakeTray()
+    tray.show_settings()
+    created[0].finished.callbacks[0](app_mod.QDialog.DialogCode.Accepted)
+    assert created[0].cfg is not cfg
+    assert tray.cfg["symbols"] == ["A.TO", "B.TO"]
+    assert tray.cfg["last_results"] == {"A.TO": {"verdict": "BUY"}}
+    assert tray.calls == ["save", "timer", "menu", "data", "sync"]
+
+
 def test_tray_icon_alert_for_buy_independent_of_notify_setting():
     class FakeTray:
         _update_tray_state = app_mod.TrayApp._update_tray_state
@@ -917,7 +991,7 @@ def test_screener_worker_success(monkeypatch, qapp):
     monkeypatch.setattr(
         screener_mod,
         "screen_symbols",
-        lambda u, min_score, progress_cb, errors=None: progress_cb(1, 1, "A.TO") or [Hit()],
+        lambda u, min_score, progress_cb, errors=None, cancel=None: progress_cb(1, 1, "A.TO") or [Hit()],
     )
     w = app_mod.ScreenerWorker("tsx_composite", 55, 10, signals)
     w.run()
@@ -941,7 +1015,7 @@ def test_screener_worker_includes_partial_errors(monkeypatch, qapp):
         def to_dict(self):
             return {"symbol": "A.TO", "score": 60}
 
-    def fake_screen(universe, min_score, progress_cb, errors=None):
+    def fake_screen(universe, min_score, progress_cb, errors=None, cancel=None):
         errors.append("Y.TO: no data")
         return [Hit()]
 
@@ -1256,6 +1330,101 @@ def test_notification_repeats_for_same_verdict_on_new_day():
     assert "AAPL" in tray.messages[0][0]
 
 
+def test_details_dialog_add_capital_table(qapp):
+    gate = {
+        "symbol": "A.TO",
+        "price": 12.34,
+        "change_pct": 1.5,
+        "verdict": "ADD",
+        "reasons": ["uptrend intact", "RSI 55 constructive"],
+        "metrics": {"trend": "up", "rsi14": 55.0, "macd_hist": 0.5},
+        "checked_at": "2024-05-06T12:00:00+00:00",
+    }
+    cfg = {"symbols": ["A.TO", "B.TO"], "last_results": {"A.TO": {"add_capital": gate}}}
+    checked = []
+    dlg = app_mod.DetailsDialog(cfg, on_check_symbol=checked.append)
+    assert dlg.tabs.tabText(1) == "Add capital"
+    assert dlg.add_table.rowCount() == 2
+    check_btn = dlg.add_table.cellWidget(0, 0)
+    assert check_btn is not None
+    check_btn.click()
+    assert checked == ["A.TO"]
+    assert dlg.add_table.item(0, 1).text() == "A.TO"
+    assert dlg.add_table.item(0, 2).text() == "12.34"
+    assert dlg.add_table.item(0, 4).text() == "ADD"
+    assert dlg.add_table.item(0, 5).text() == "Up"
+    assert dlg.add_table.item(0, 6).text() == "55.0"
+    assert dlg.add_table.item(0, 9).text() == "uptrend intact"
+    assert dlg.add_table.item(1, 4).text() == "—"
+    dlg.set_check_status({"A.TO": "pending"})
+    assert not check_btn.isEnabled()
+    assert dlg.add_table.item(0, 4).text() == "PENDING"
+    dlg._open_symbol_from_add_capital(0, 0)
+    assert dlg.symbol_box.currentText() == "A.TO"
+    assert dlg.tabs.currentIndex() == 2
+    dlg.update_data({"symbols": ["A.TO", "B.TO", "C.TO"], "last_results": cfg["last_results"]})
+    assert dlg.add_table.rowCount() == 3
+    assert dlg.add_table.item(2, 1).text() == "C.TO"
+    assert dlg.add_table.cellWidget(2, 0) is not None
+    dlg.close()
+
+
+def test_add_capital_notifies_independently_once_per_day():
+    class Tray:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def showMessage(self, *args):
+            self.owner.messages.append(args)
+
+    class FakeTray:
+        _on_result = app_mod.TrayApp._on_result
+
+        def __init__(self):
+            self.cfg = {"last_results": {}, "notify_on": ["BUY"]}
+            self._check_status = {}
+            self._status_since = {}
+            self._last_notified = {}
+            self.messages = []
+            self.tray = Tray(self)
+
+        def _results(self):
+            return self.cfg["last_results"]
+
+        def _save(self):
+            pass
+
+        def _rebuild_menu(self):
+            pass
+
+        def _refresh_details_data(self):
+            pass
+
+        def _sync_details_status(self):
+            pass
+
+    tray = FakeTray()
+
+    def result(day):
+        checked_at = f"2024-05-{day}T12:00:00+00:00"
+        res = app_mod.AnalysisResult("AAPL", "HOLD", "hold", "", True, "", checked_at)
+        res.add_capital = {
+            "verdict": "ADD",
+            "price": 10.0,
+            "change_pct": 1.0,
+            "reasons": ["uptrend intact"],
+            "metrics": {"trend": "up"},
+            "checked_at": checked_at,
+        }
+        return res
+
+    tray._on_result(result(6))
+    tray._on_result(result(6))
+    tray._on_result(result(7))
+    assert len(tray.messages) == 2
+    assert "adding capital" in tray.messages[0][1].lower()
+
+
 def test_main_sets_wayland_desktop_file_name(qapp, monkeypatch):
     calls = {}
 
@@ -1367,4 +1536,107 @@ def test_save_warns_on_oserror(monkeypatch, caplog):
 
     monkeypatch.setattr(app_mod, "save_config", lambda cfg: None)
     assert tray._save() is True
+
+
+def test_analysis_worker_deep_copies_config(qapp):
+    cfg = {"ai": {"command": ["ai"]}}
+    worker = app_mod.AnalysisWorker([], cfg, app_mod.WorkerSignals())
+    cfg["ai"]["command"].append("mutated")
+    assert worker.cfg["ai"]["command"] == ["ai"]
+
+
+def test_settings_result_config_excludes_runtime_state(qapp):
+    cfg = {
+        "symbols": ["A.TO"],
+        "last_results": {"A.TO": {"verdict": "BUY"}},
+        "details_size": [900, 700],
+        "ai": {"command": ["ai", "{prompt}"]},
+    }
+    dlg = app_mod.SettingsDialog(cfg)
+    out = dlg.result_config()
+    assert out["symbols"] == ["A.TO"]
+    assert out["ai"]["command"] == ["ai", "{prompt}"]
+    assert "last_results" not in out
+    assert "details_size" not in out
+    dlg.close()
+
+
+def test_details_dialog_cleanup_is_idempotent(qapp):
+    root = logging.getLogger()
+    before = len(root.handlers)
+    dlg = app_mod.DetailsDialog({"symbols": ["A.TO"], "last_results": {}})
+    assert len(root.handlers) == before + 1
+    dlg._cleanup_terminal()
+    assert len(root.handlers) == before
+    dlg._cleanup_terminal()
+    assert len(root.handlers) == before
+    dlg.close()
+
+
+def test_tray_activation_closes_visible_details():
+    class FakeDialog:
+        def __init__(self):
+            self.closed = False
+
+        def isVisible(self):
+            return True
+
+        def close(self):
+            self.closed = True
+
+    class FakeTray:
+        _on_activated = app_mod.TrayApp._on_activated
+
+        def __init__(self):
+            self._details_dialog = FakeDialog()
+            self.cfg = {"symbols": ["A.TO"]}
+            self.shown = []
+
+        def manage_symbols(self):
+            pass
+
+        def show_details(self, symbol):
+            self.shown.append(symbol)
+
+    tray = FakeTray()
+    tray._on_activated(app_mod.QSystemTrayIcon.ActivationReason.Trigger)
+    assert tray._details_dialog.closed
+    assert tray.shown == []
+
+
+def test_screener_worker_passes_cancel_event(monkeypatch, qapp):
+    seen = {}
+    signals = app_mod.ScreenerSignals()
+
+    def fake_screen(universe, min_score, progress_cb, errors=None, cancel=None):
+        seen["cancel"] = cancel
+        return []
+
+    monkeypatch.setattr(screener_mod, "get_universe", lambda mode, limit: [{"symbol": "A.TO"}])
+    monkeypatch.setattr(screener_mod, "screen_symbols", fake_screen)
+    worker = app_mod.ScreenerWorker("tsx_composite", 55, 10, signals)
+    worker.run()
+    assert seen["cancel"] is worker._cancel
+
+
+def test_screener_dialog_cancel_requests_worker_stop(qapp):
+    dlg = app_mod.ScreenerDialog()
+
+    class Worker:
+        def __init__(self):
+            self.cancelled = False
+
+        def is_alive(self):
+            return True
+
+        def cancel(self):
+            self.cancelled = True
+
+    worker = Worker()
+    dlg._thread = worker
+    dlg.cancel_btn.setEnabled(True)
+    dlg._cancel_scan()
+    assert worker.cancelled
+    assert not dlg.cancel_btn.isEnabled()
+    dlg.close()
 
