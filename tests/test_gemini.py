@@ -114,6 +114,77 @@ def test_yf_symbol_candidates_tries_us_and_tsx():
     assert gemini._yf_symbol_candidates("") == []
 
 
+def test_fetch_live_history_returns_normalized_daily_bars(monkeypatch):
+    idx = pd.date_range("2024-01-01", periods=60, freq="B")
+    columns = pd.MultiIndex.from_product([["AAPL"], ["Close", "Volume"]])
+    data = pd.DataFrame(
+        [[i, 1_000_000] for i in range(1, 61)],
+        index=idx,
+        columns=columns,
+    )
+
+    monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(download=lambda symbol, **kwargs: data))
+    df, symbol, err = gemini.fetch_live_history("AAPL")
+    assert err == ""
+    assert symbol == "AAPL"
+    assert list(df.columns) == ["Close", "Volume"]
+    assert len(df) == 60
+
+
+def test_fetch_live_history_prefers_candidate_with_enough_bars(monkeypatch):
+    idx = pd.date_range("2024-01-01", periods=60, freq="B")
+    long_df = pd.DataFrame({"Close": range(1, 61), "Volume": [1_000_000] * 60}, index=idx)
+    short_df = long_df.tail(4)
+    calls = []
+
+    def download(symbol, **kwargs):
+        calls.append(symbol)
+        return short_df if symbol == "AAPL" else long_df
+
+    monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(download=download))
+    df, symbol, err = gemini.fetch_live_history("AAPL")
+    assert err == ""
+    assert symbol == "AAPL.TO"
+    assert len(df) == 60
+    assert calls == ["AAPL", "AAPL.TO"]
+
+
+def test_fetch_live_history_follows_yahoo_ticker_change(monkeypatch):
+    idx = pd.date_range("2024-01-01", periods=60, freq="B")
+    long_df = pd.DataFrame({"Close": range(1, 61), "Volume": [1_000_000] * 60}, index=idx)
+    short_df = long_df.tail(4)
+    calls = []
+    searches = []
+
+    def download(symbol, **kwargs):
+        calls.append(symbol)
+        return short_df if symbol == "OLD.TO" else long_df
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def get_info(self):
+            return {"longName": "Fund Name"}
+
+    class FakeSearch:
+        def __init__(self, query, **kwargs):
+            searches.append((query, kwargs))
+            self.quotes = [
+                {"symbol": "WRONG.TO", "prevTicker": "OTHER.TO"},
+                {"symbol": "NEW.TO", "prevTicker": "OLD.TO"},
+            ]
+
+    fake_yf = SimpleNamespace(download=download, Ticker=FakeTicker, Search=FakeSearch)
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+    df, symbol, err = gemini.fetch_live_history("OLD.TO")
+    assert err == ""
+    assert symbol == "NEW.TO"
+    assert len(df) == 60
+    assert calls == ["OLD.TO", "NEW.TO"]
+    assert searches[0][0] == "Fund Name"
+
+
 def test_fetch_live_snapshot_uses_adjusted_prices_and_candidates(monkeypatch):
     calls = []
     idx = pd.date_range("2024-01-01", periods=60, freq="B")
@@ -527,3 +598,91 @@ def test_error_classifiers():
     assert gemini._is_refusal_error("I can't access real-time data")
     assert gemini._is_timeout_error("agy: timed out after 5s")
     assert gemini._is_unusable_error("unusable analysis: no verdict")
+
+
+def test_run_analysis_command_nonzero_exit_with_output_is_failure(monkeypatch):
+    proc = subprocess.CompletedProcess(["gemini"], 1, "VERDICT: BUY\nSUMMARY: up", "boom")
+    monkeypatch.setattr(gemini, "_run_command", lambda *a, **k: proc)
+    result, err = gemini._run_analysis_command(["gemini"], "X", 10)
+    assert result is None
+    assert "boom" in err
+
+    proc = subprocess.CompletedProcess(["gemini"], 1, "VERDICT: BUY\nSUMMARY: up", "")
+    monkeypatch.setattr(gemini, "_run_command", lambda *a, **k: proc)
+    result, err = gemini._run_analysis_command(["gemini"], "X", 10)
+    assert result is None
+    assert "VERDICT: BUY" in err
+
+
+def test_ollama_fallback_nonzero_exit_with_output_is_failure(monkeypatch):
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ollama")
+    monkeypatch.setattr(gemini.shutil, "which", lambda c: "/bin/ollama")
+    monkeypatch.setattr(gemini, "fetch_live_snapshot", lambda s: ("LIVE DATA", ""))
+    proc = subprocess.CompletedProcess(["ollama"], 1, "VERDICT: BUY\nSUMMARY: up", "boom")
+    monkeypatch.setattr(gemini, "_run_command", lambda *a, **k: proc)
+    res = gemini._ollama_fallback("XIC.TO", "prompt", {"ai": {"ollama_model": "m"}}, "t", ["429 quota"])
+    assert res and not res.ok and res.verdict == "ERROR"
+
+
+def test_ollama_fallback_strict_retry_nonzero_exit_is_failure(monkeypatch):
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ollama")
+    monkeypatch.setattr(gemini.shutil, "which", lambda c: "/bin/ollama")
+    monkeypatch.setattr(gemini, "fetch_live_snapshot", lambda s: ("LIVE DATA", ""))
+    replies = iter([
+        subprocess.CompletedProcess(["ollama"], 0, "no usable verdict", ""),
+        subprocess.CompletedProcess(["ollama"], 1, "VERDICT: BUY\nSUMMARY: up", "boom"),
+    ])
+    monkeypatch.setattr(gemini, "_run_command", lambda *a, **k: next(replies))
+    res = gemini._ollama_fallback("XIC.TO", "prompt", {"ai": {"ollama_model": "m"}}, "t", ["429 quota"])
+    assert res and not res.ok and res.verdict == "ERROR"
+    assert "retry error: boom" in res.full_text
+
+
+def test_parse_analysis_negation_aware_fallback():
+    assert gemini.parse_analysis("X", "No reason to buy; hold")[0] == "HOLD"
+    assert gemini.parse_analysis("X", "Do not sell")[0] == "UNKNOWN"
+    assert gemini.parse_analysis("X", "Do not sell; buy more")[0] == "BUY"
+
+
+def test_parse_analysis_uses_last_verdict_and_tail_caution():
+    text = (
+        "Risk: wait for a pullback before adding more\n"
+        "Momentum is strong\n"
+        "VERDICT: BUY\n"
+        "SUMMARY: breakout confirmed"
+    )
+    assert gemini.parse_analysis("X", text)[0] == "BUY"
+    text = "VERDICT: WAIT\nSUMMARY: first\n\nVERDICT: BUY\nSUMMARY: final"
+    assert gemini.parse_analysis("X", text) == ("BUY", "final")
+
+
+def test_fetch_live_history_renames_bare_candidate(monkeypatch):
+    idx = pd.date_range("2024-01-01", periods=60, freq="B")
+    long_df = pd.DataFrame({"Close": range(1, 61), "Volume": [1_000_000] * 60}, index=idx)
+    short_df = long_df.tail(4)
+    calls = []
+
+    def download(symbol, **kwargs):
+        calls.append(symbol)
+        if symbol == "OLD":
+            return pd.DataFrame()
+        return short_df if symbol == "OLD.TO" else long_df
+
+    class FakeTicker:
+        def __init__(self, symbol):
+            self.symbol = symbol
+
+        def get_info(self):
+            return {"longName": "Fund Name"} if self.symbol == "OLD.TO" else {}
+
+    class FakeSearch:
+        def __init__(self, query, **kwargs):
+            self.quotes = [{"symbol": "NEW.TO", "prevTicker": "OLD.TO"}]
+
+    fake_yf = SimpleNamespace(download=download, Ticker=FakeTicker, Search=FakeSearch)
+    monkeypatch.setitem(sys.modules, "yfinance", fake_yf)
+    df, symbol, err = gemini.fetch_live_history("OLD")
+    assert err == ""
+    assert symbol == "NEW.TO"
+    assert len(df) == 60
+    assert calls == ["OLD", "OLD.TO", "NEW.TO"]

@@ -30,6 +30,7 @@ class AnalysisResult:
     ok: bool
     error: str = ""
     checked_at: str = ""
+    add_capital: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -40,6 +41,7 @@ class AnalysisResult:
             "ok": self.ok,
             "error": self.error,
             "checked_at": self.checked_at,
+            "add_capital": self.add_capital,
         }
 
 
@@ -166,35 +168,53 @@ def _resolve_command(cmd: str) -> str | None:
 def _reconcile_verdict(verdict: str, summary: str, text: str) -> str:
     if verdict != "BUY":
         return verdict
-    combined = f"{summary}\n{text or ''}".lower()
-    if _has_caution(combined):
+    # Only the summary and trailing lines describe the final call; an earlier
+    # risk paragraph must not downgrade it.
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    combined = f"{summary}\n" + "\n".join(lines[-2:])
+    if _has_caution(combined.lower()):
         return "WAIT"
     return verdict
+
+
+def _negated_cue(text: str, cues: str) -> bool:
+    return bool(
+        re.search(
+            rf"\b(?:no|not|never|avoid|don'?t|do not|cannot|can'?t|wouldn'?t)\b[^.;\n]{{0,30}}\b(?:{cues})\b",
+            text,
+        )
+    )
+
+
+def _last_match(pattern: Any, text: str) -> Any:
+    matches = list(pattern.finditer(text))
+    return matches[-1] if matches else None
 
 
 def parse_analysis(symbol: str, text: str) -> tuple[str, str]:
     verdict = "UNKNOWN"
     summary = ""
-    m = VERDICT_RE.search(text or "")
+    text = text or ""
+    m = _last_match(VERDICT_RE, text)
     if m:
         verdict = m.group(1).upper()
     else:
-        low = (text or "").lower()
-        if (
-            re.search(r"\b(buy|add capital|accumulate|strong buy)\b", low)
-            and not _has_caution(low)
-            and not _CAUTION_RE.search(low)
-        ):
-            verdict = "BUY"
-        elif _has_caution(low) or _CAUTION_RE.search(low) or re.search(
-            r"\b(wait and see|wait|hold off|not yet|neutral)\b", low
-        ):
+        low = text.lower()
+        buy_cues = r"buy|buying|add capital|accumulate|accumulating|strong buy"
+        sell_cues = r"sell|selling|sold"
+        buy = bool(re.search(rf"\b(?:{buy_cues})\b", low)) and not _negated_cue(low, buy_cues)
+        sell = bool(re.search(rf"\b(?:{sell_cues})\b", low)) and not _negated_cue(low, sell_cues)
+        if _has_caution(low) or _CAUTION_RE.search(low):
             verdict = "WAIT"
-        elif re.search(r"\b(sell|selling|sold)\b", low):
+        elif buy and sell:
+            verdict = "UNKNOWN"
+        elif buy:
+            verdict = "BUY"
+        elif sell:
             verdict = "SELL"
-        elif re.search(r"\bhold\b", low):
+        elif re.search(r"\bhold(?:ing)?\b", low):
             verdict = "HOLD"
-    ms = SUMMARY_RE.search(text or "")
+    ms = _last_match(SUMMARY_RE, text)
     if ms:
         summary = _strip_md(ms.group(1))
     if not summary:
@@ -336,20 +356,58 @@ def _fmt_num(v: Any, digits: int = 4) -> str:
     return f"{f:.{digits}f}"
 
 
-def fetch_live_snapshot(symbol: str) -> tuple[str, str]:
+def _resolve_renamed_symbol(symbol: str, yf: Any) -> str | None:
+    """Follow Yahoo's prevTicker link when a symbol only has post-rename bars."""
+    s = (symbol or "").strip().upper()
+    search_cls = getattr(yf, "Search", None)
+    if not s or search_cls is None:
+        return None
+    try:
+        info = yf.Ticker(s).get_info() or {}
+        name = info.get("longName") or info.get("shortName")
+        if not name:
+            return None
+        quotes = getattr(search_cls(name, max_results=10, news_count=0), "quotes", []) or []
+        for quote in quotes:
+            prev = str(quote.get("prevTicker") or "").strip().upper()
+            new = str(quote.get("symbol") or "").strip()
+            if prev == s and new and new.upper() != s:
+                return new
+    except Exception as e:
+        log.debug("Could not resolve renamed Yahoo symbol for %s: %s", s, e)
+    return None
+
+
+def fetch_live_history(symbol: str) -> tuple[Any | None, str, str]:
+    """Return normalized daily bars for the first working Yahoo symbol candidate."""
     try:
         import pandas as pd
         import yfinance as yf
-        from .screener import _sma, _rsi, _macd  # type: ignore
     except Exception as e:
-        return "", f"Live data unavailable (missing dependency): {e}"
+        return None, "", f"Live data unavailable (missing dependency): {e}"
 
     candidates = _yf_symbol_candidates(symbol)
     if not candidates:
-        return "", "No symbol provided for live data."
-    data = None
-    ysym = candidates[0]
+        return None, "", "No symbol provided for live data."
+
+    def normalize(data: Any, ysym: str) -> tuple[Any | None, str]:
+        df = data
+        if isinstance(getattr(df, "columns", None), pd.MultiIndex):
+            if ysym in df.columns.get_level_values(0):
+                df = df[ysym].copy()
+            elif ysym in df.columns.get_level_values(-1):
+                df = df.xs(ysym, axis=1, level=-1)
+            else:
+                try:
+                    df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
+                except Exception:
+                    pass
+        if "Close" not in df.columns:
+            return None, f"Live data for {ysym} missing Close prices."
+        return df.dropna(subset=["Close"]), ""
+
     errors: list[str] = []
+    short: tuple[Any, str] | None = None
     for candidate in candidates:
         try:
             candidate_data = yf.download(
@@ -361,29 +419,46 @@ def fetch_live_snapshot(symbol: str) -> tuple[str, str]:
         if candidate_data is None or getattr(candidate_data, "empty", True):
             errors.append(f"{candidate}: no data")
             continue
-        data = candidate_data
-        ysym = candidate
-        break
-    if data is None:
-        detail = f" Last error: {errors[-1]}" if errors else ""
-        return "", f"No live market data returned for {symbol} (tried {', '.join(candidates)}).{detail}"
+        df, err = normalize(candidate_data, candidate)
+        if err:
+            errors.append(err)
+            continue
+        if len(df) >= 30:
+            return df, candidate, ""
+        if short is None:
+            short = (df, candidate)
 
-    df = data
-    if isinstance(getattr(df, "columns", None), pd.MultiIndex):
-        if ysym in df.columns.get_level_values(0):
-            df = df[ysym].copy()
-        elif ysym in df.columns.get_level_values(-1):
-            df = df.xs(ysym, axis=1, level=-1)
-        else:
+    if short is not None:
+        renamed = _resolve_renamed_symbol(short[1], yf)
+        if renamed:
             try:
-                df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-            except Exception:
-                pass
-    if "Close" not in df.columns:
-        return "", f"Live data for {ysym} missing Close prices."
-    df = df.dropna(subset=["Close"])
-    if len(df) < 30:
-        return "", f"Insufficient live history for {ysym} ({len(df)} rows)."
+                renamed_data = yf.download(
+                    renamed, period="14mo", interval="1d", progress=False, auto_adjust=True, threads=False
+                )
+            except Exception as e:
+                log.debug("Live data download failed for renamed symbol %s: %s", renamed, e)
+            else:
+                if renamed_data is not None and not getattr(renamed_data, "empty", True):
+                    df, err = normalize(renamed_data, renamed)
+                    if not err and len(df) >= 30:
+                        log.info("Yahoo reports %s renamed to %s; using the new symbol.", symbol, renamed)
+                        return df, renamed, ""
+        df, ysym = short
+        return None, ysym, f"Insufficient live history for {ysym} ({len(df)} rows)."
+
+    detail = f" Last error: {errors[-1]}" if errors else ""
+    return None, "", f"No live market data returned for {symbol} (tried {', '.join(candidates)}).{detail}"
+
+
+def fetch_live_snapshot(symbol: str) -> tuple[str, str]:
+    try:
+        from .screener import _sma, _rsi, _macd  # type: ignore
+    except Exception as e:
+        return "", f"Live data unavailable (missing dependency): {e}"
+
+    df, ysym, err = fetch_live_history(symbol)
+    if err:
+        return "", err
 
     close = df["Close"].astype(float)
     vol = df["Volume"].astype(float) if "Volume" in df.columns else None
@@ -582,7 +657,7 @@ def _ollama_fallback(
     out = (proc.stdout or "").strip()
     err = (proc.stderr or "").strip()
     text = out if out else err
-    if proc.returncode != 0 and not out:
+    if proc.returncode != 0:
         note = f"Prior AI attempts failed:\n{prior_text}\nOllama fallback ({model}) error: {(err or text)[:500]}"
         return AnalysisResult(symbol, "ERROR", _friendly_error(err or text)[:240], note, False, note, checked_at)
 
@@ -615,7 +690,7 @@ def _ollama_fallback(
             out = (proc.stdout or "").strip()
             err = (proc.stderr or "").strip()
             retry_text = out if out else err
-            if proc.returncode != 0 and not out:
+            if proc.returncode != 0:
                 retry_err = (err or retry_text or f"exit {proc.returncode}")[:500]
             else:
                 verdict, summary = parse_analysis(symbol, retry_text)
@@ -741,10 +816,10 @@ def _run_analysis_command(
 
     out = (proc.stdout or "").strip()
     err = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return None, (err or out or f"exit {proc.returncode}")
     text = out if out else err
     checked_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    if proc.returncode != 0 and not out:
-        return None, (err or text or f"exit {proc.returncode}")
 
     if progress:
         try:
@@ -752,16 +827,10 @@ def _run_analysis_command(
         except Exception:
             pass
     verdict, summary = parse_analysis(symbol, text)
-    primary_err = _friendly_error(err) if proc.returncode != 0 and err else ""
-    ok = proc.returncode == 0 or bool(out)
-    if verdict == "ERROR" and _is_fallback_error(err or text):
-        return None, (err or text)
-    if verdict == "UNKNOWN" and proc.returncode != 0:
-        return None, (err or text or "unknown verdict")
     if _is_unusable_analysis(text, verdict):
         detail = (text or err or "missing actionable verdict")[:300]
         return None, f"unusable analysis: {detail}"
-    return AnalysisResult(symbol, verdict, summary or "(no summary)", text, ok, primary_err, checked_at), ""
+    return AnalysisResult(symbol, verdict, summary or "(no summary)", text, True, "", checked_at), ""
 
 
 def _agy_fallback_models(argv: list[str], cfg: dict[str, Any]) -> list[str]:
