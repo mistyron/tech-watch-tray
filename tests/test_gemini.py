@@ -149,6 +149,37 @@ def test_fetch_live_history_prefers_candidate_with_enough_bars(monkeypatch):
     assert calls == ["AAPL", "AAPL.TO"]
 
 
+def test_fetch_live_history_uses_short_history_when_nothing_longer(monkeypatch):
+    idx = pd.date_range("2024-01-01", periods=11, freq="B")
+    df = pd.DataFrame({"Close": range(1, 12), "Volume": [1_000_000] * 11}, index=idx)
+
+    monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(download=lambda symbol, **kwargs: df))
+    out, symbol, err = gemini.fetch_live_history("URA.TO")
+    assert err == ""
+    assert symbol == "URA.TO"
+    assert len(out) == 11
+
+
+def test_fetch_live_snapshot_handles_short_history(monkeypatch):
+    idx = pd.date_range("2024-01-01", periods=11, freq="B")
+    df = pd.DataFrame({"Close": range(1, 12), "Volume": [1_000_000] * 11}, index=idx)
+
+    monkeypatch.setitem(sys.modules, "yfinance", SimpleNamespace(download=lambda symbol, **kwargs: df))
+    text, err = gemini.fetch_live_snapshot("URA.TO")
+    assert err == ""
+    assert "Bars used: 11" in text
+    assert "SMA50: n/a" in text
+
+
+def test_guard_fallback_buy_waits_when_sma50_unavailable():
+    verdict, summary, text = gemini._guard_fallback_buy(
+        "Price: 35.69\nSMA50: n/a\n", "BUY", "breakout", "body"
+    )
+    assert verdict == "WAIT"
+    assert "50-day" in summary
+    assert "Verdict adjusted" in text
+
+
 def test_fetch_live_history_follows_yahoo_ticker_change(monkeypatch):
     idx = pd.date_range("2024-01-01", periods=60, freq="B")
     long_df = pd.DataFrame({"Close": range(1, 61), "Volume": [1_000_000] * 60}, index=idx)

@@ -108,11 +108,11 @@ Adjust `Exec` if you move the project.
 ## Notes / limitations
 
 - Normal checks rely on the configured AI command/provider to analyze/report technicals for the symbol you provide; results depend on the provider's available data/tools and may be incomplete or stale. The optional Ollama fallback and TSX screener fetch Yahoo Finance data directly (adjusted prices).
-- The local Ollama fallback runs on a live Yahoo Finance snapshot and reports `WAIT` instead of `BUY` when the snapshot price is below the 50-day SMA.
+- The local Ollama fallback runs on a live Yahoo Finance snapshot and reports `WAIT` instead of `BUY` when the snapshot price is below the 50-day SMA or the SMA is unavailable.
 - The live snapshot tries the bare symbol first, then common Canadian suffixes such as `.TO`, which supports both US and TSX symbols.
 - The add-capital gate uses fixed technical rules on daily Yahoo Finance bars. It is a conservative second opinion, not a prediction, and is unavailable if the optional screener dependencies are missing.
 - Follow-up questions use the configured `ai.command`. Quota/rate/auth/timeout failures try other `agy` models, then the local Ollama fallback with a live Yahoo Finance snapshot. The conversation is kept in memory only while the dialog is open.
-- If Yahoo moves a security to a new ticker, the app follows Yahoo's ticker-change link automatically, so checks continue under the new Yahoo symbol (for example HURA.TO → URA.TO).
+- If Yahoo moves a security to a new ticker, the app follows Yahoo's ticker-change link automatically, so checks continue under the new Yahoo symbol (for example HURA.TO → URA.TO). If Yahoo has only a few bars for the new ticker, checks use the available history and show indicators that need more bars as `n/a`.
 - Treat output as informational, not financial advice.
 - AI prompts can take time and require network/auth; failures are shown in notifications and stored per symbol.
 - For unattended daily checks, make sure your configured `ai.command` works non-interactively in a terminal.

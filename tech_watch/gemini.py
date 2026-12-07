@@ -425,7 +425,7 @@ def fetch_live_history(symbol: str) -> tuple[Any | None, str, str]:
             continue
         if len(df) >= 30:
             return df, candidate, ""
-        if short is None:
+        if short is None or len(df) > len(short[0]):
             short = (df, candidate)
 
     if short is not None:
@@ -444,6 +444,9 @@ def fetch_live_history(symbol: str) -> tuple[Any | None, str, str]:
                         log.info("Yahoo reports %s renamed to %s; using the new symbol.", symbol, renamed)
                         return df, renamed, ""
         df, ysym = short
+        if len(df) >= 2:
+            log.info("Only %d daily bars available for %s; using limited history.", len(df), ysym)
+            return df, ysym, ""
         return None, ysym, f"Insufficient live history for {ysym} ({len(df)} rows)."
 
     detail = f" Last error: {errors[-1]}" if errors else ""
@@ -607,6 +610,10 @@ def _guard_fallback_buy(
         return verdict, summary, text
     price = _snapshot_number(snapshot, "Price")
     sma50 = _snapshot_number(snapshot, "SMA50")
+    if price is not None and sma50 is None:
+        summary = "Not enough history to confirm the 50-day trend; waiting for more daily bars."
+        note = "[Verdict adjusted: the live snapshot has no 50-day SMA yet.]"
+        return "WAIT", summary, f"{text}\n\n{note}"
     if price is None or sma50 is None or price >= sma50:
         return verdict, summary, text
     summary = (
