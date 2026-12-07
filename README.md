@@ -10,7 +10,7 @@ A small Linux tray application for KDE/Plasma that monitors stock/security techn
 - Parses a simple `VERDICT`/`SUMMARY` from the response.
 - Shows a desktop notification when a verdict matches your alert set (default: `BUY`).
 - Runs a deterministic add-capital check on the same daily bars: `ADD` only when the long-term trend is intact, RSI is constructive, MACD is positive, price is at or above SMA20, and no falling-knife flags are present (weak/oversold RSI, consecutive down closes, sharp drop from the 20-day high). The latest price and signal are shown in the **Add capital** tab, each row has its own check button, and an ADD notifies at most once per symbol per day.
-- Lets you view the full response per symbol from the tray menu.
+- Lets you view the full response per symbol from the tray menu, and ask the configured AI follow-up questions about that response from the **Security details → AI response** tab.
 
 ## Architecture
 
@@ -108,8 +108,10 @@ Adjust `Exec` if you move the project.
 ## Notes / limitations
 
 - Normal checks rely on the configured AI command/provider to analyze/report technicals for the symbol you provide; results depend on the provider's available data/tools and may be incomplete or stale. The optional Ollama fallback and TSX screener fetch Yahoo Finance data directly (adjusted prices).
+- The local Ollama fallback runs on a live Yahoo Finance snapshot and reports `WAIT` instead of `BUY` when the snapshot price is below the 50-day SMA.
 - The live snapshot tries the bare symbol first, then common Canadian suffixes such as `.TO`, which supports both US and TSX symbols.
 - The add-capital gate uses fixed technical rules on daily Yahoo Finance bars. It is a conservative second opinion, not a prediction, and is unavailable if the optional screener dependencies are missing.
+- Follow-up questions use the configured `ai.command`. Quota/rate/auth/timeout failures try other `agy` models, then the local Ollama fallback with a live Yahoo Finance snapshot. The conversation is kept in memory only while the dialog is open.
 - If Yahoo moves a security to a new ticker, the app follows Yahoo's ticker-change link automatically, so checks continue under the new Yahoo symbol (for example HURA.TO → URA.TO).
 - Treat output as informational, not financial advice.
 - AI prompts can take time and require network/auth; failures are shown in notifications and stored per symbol.

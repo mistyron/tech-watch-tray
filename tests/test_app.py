@@ -516,6 +516,42 @@ def test_details_dialog_check_button_without_callback_is_safe(qapp):
     dlg.close()
 
 
+def test_details_dialog_followup_question(qapp, monkeypatch):
+    monkeypatch.setattr(app_mod, "ask_followup", lambda *args, **kwargs: "Watch 42.00.")
+    cfg = {
+        "symbols": ["A.TO"],
+        "last_results": {
+            "A.TO": {
+                "verdict": "WAIT",
+                "summary": "wait for confirmation",
+                "full_text": "VERDICT: WAIT\nSUMMARY: wait for confirmation",
+            }
+        },
+    }
+    dlg = app_mod.DetailsDialog(cfg)
+    assert dlg.followup_send.isEnabled()
+    dlg.followup_input.setText("Which level should I watch?")
+    dlg._send_followup()
+    assert dlg._followup_thread is not None
+    dlg._followup_thread.join(timeout=2)
+    qapp.processEvents()
+    text = dlg.followup_box.toPlainText()
+    assert "Which level should I watch?" in text
+    assert "Watch 42.00." in text
+    assert dlg.followup_send.isEnabled()
+    dlg.close()
+
+
+def test_details_dialog_followup_disabled_without_response(qapp):
+    dlg = app_mod.DetailsDialog({"symbols": ["A.TO"], "last_results": {}})
+    assert not dlg.followup_input.isEnabled()
+    assert not dlg.followup_send.isEnabled()
+    dlg.followup_input.setText("Any question?")
+    dlg._send_followup()
+    assert "No AI response available" in dlg.followup_box.toPlainText()
+    dlg.close()
+
+
 def test_show_details_wires_single_symbol_check(qapp, monkeypatch):
     monkeypatch.setattr(app_mod, "load_config", lambda: {"symbols": ["A.TO"], "last_results": {}})
 

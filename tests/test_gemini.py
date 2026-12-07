@@ -204,6 +204,7 @@ def test_fetch_live_snapshot_uses_adjusted_prices_and_candidates(monkeypatch):
     assert all(kwargs["auto_adjust"] is True for _, kwargs in calls)
     assert all(kwargs["period"] == "14mo" for _, kwargs in calls)
     assert "AAPL.TO" in text
+    assert "Price vs SMA50: above" in text
 
 
 def test_fetch_live_snapshot_retries_after_candidate_exception(monkeypatch):
@@ -376,6 +377,36 @@ def test_ollama_fallback_success(monkeypatch):
     assert "Yahoo Finance snapshot" in res.full_text
 
 
+def test_ollama_fallback_downgrades_buy_below_sma50(monkeypatch):
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ollama")
+    monkeypatch.setattr(gemini.shutil, "which", lambda c: "/bin/ollama")
+    snapshot = (
+        "Price: 100.0000 (+1.00% vs prior close)\n"
+        "SMA20: 101.0000 | SMA50: 110.0000 | SMA200: 120.0000"
+    )
+    monkeypatch.setattr(gemini, "fetch_live_snapshot", lambda s: (snapshot, ""))
+    proc = subprocess.CompletedProcess(["ollama"], 0, "VERDICT: BUY\nSUMMARY: breakout confirmed", "")
+    monkeypatch.setattr(gemini, "_run_command", lambda *a, **k: proc)
+    res = gemini._ollama_fallback("XIC.TO", "prompt", {"ai": {"ollama_model": "m"}}, "t", ["429 quota"])
+    assert res and res.ok and res.verdict == "WAIT"
+    assert "below the 50-day SMA" in res.summary
+    assert "Verdict adjusted" in res.full_text
+
+
+def test_ollama_fallback_keeps_buy_above_sma50(monkeypatch):
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ollama")
+    monkeypatch.setattr(gemini.shutil, "which", lambda c: "/bin/ollama")
+    snapshot = (
+        "Price: 120.0000 (+1.00% vs prior close)\n"
+        "SMA20: 115.0000 | SMA50: 110.0000 | SMA200: 100.0000"
+    )
+    monkeypatch.setattr(gemini, "fetch_live_snapshot", lambda s: (snapshot, ""))
+    proc = subprocess.CompletedProcess(["ollama"], 0, "VERDICT: BUY\nSUMMARY: breakout confirmed", "")
+    monkeypatch.setattr(gemini, "_run_command", lambda *a, **k: proc)
+    res = gemini._ollama_fallback("XIC.TO", "prompt", {"ai": {"ollama_model": "m"}}, "t", ["429 quota"])
+    assert res and res.ok and res.verdict == "BUY"
+
+
 def test_ollama_fallback_snapshot_error(monkeypatch):
     monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ollama")
     monkeypatch.setattr(gemini.shutil, "which", lambda c: "/bin/ollama")
@@ -451,6 +482,114 @@ def test_query_gemini_ollama_fallback_on_auth_error(monkeypatch):
     fb = gemini.AnalysisResult("X", "WAIT", "fb", "t", True, "", "t")
     monkeypatch.setattr(gemini, "_ollama_fallback", lambda *a, **k: fb)
     assert gemini.query_gemini("X", {"query_template": "{symbol}"}) is fb
+
+
+def test_ask_followup_builds_prompt_and_returns_answer(monkeypatch):
+    captured = {}
+
+    def command_argv(symbol, prompt, cfg):
+        captured["prompt"] = prompt
+        return ["ai", "-p", prompt]
+
+    monkeypatch.setattr(gemini, "_command_argv", command_argv)
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ai")
+    monkeypatch.setattr(
+        gemini,
+        "_run_command",
+        lambda argv, timeout, cancel=None: subprocess.CompletedProcess(argv, 0, "Use 42.", ""),
+    )
+    answer = gemini.ask_followup(
+        "X",
+        "VERDICT: WAIT\nSUMMARY: wait",
+        "Which level should I watch?",
+        {"ai": {"timeout_seconds": 30}},
+        history=[("Why wait?", "Momentum is weak.")],
+    )
+    assert answer == "Use 42."
+    prompt = captured["prompt"]
+    assert "VERDICT: WAIT" in prompt
+    assert "Which level should I watch?" in prompt
+    assert "User: Why wait?" in prompt
+    assert "Assistant: Momentum is weak." in prompt
+
+
+def test_ask_followup_timeout(monkeypatch):
+    monkeypatch.setattr(gemini, "_command_argv", lambda *a: ["ai", "{prompt}"])
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ai")
+    monkeypatch.setattr(gemini, "_ollama_followup", lambda *a, **k: None)
+
+    def boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired("ai", 10)
+
+    monkeypatch.setattr(gemini, "_run_command", boom)
+    with pytest.raises(RuntimeError, match="timed out"):
+        gemini.ask_followup("X", "response", "question", {})
+
+
+def test_ask_followup_agy_fallback_on_quota(monkeypatch):
+    argv = ["agy", "--model", "bad", "-p", "q"]
+    monkeypatch.setattr(gemini, "_command_argv", lambda *a: list(argv))
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: f"/bin/{c}")
+    calls = []
+
+    def run(cmd, timeout, cancel=None):
+        calls.append(cmd[2] if "--model" in cmd else None)
+        if "good" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "Wait for the 50-day SMA.", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "429 quota")
+
+    monkeypatch.setattr(gemini, "_run_command", run)
+    cfg = {"ai": {"agy_fallback_models": ["good"], "timeout_seconds": 5}}
+    answer = gemini.ask_followup("GLD", "VERDICT: WAIT", "Should we wait?", cfg)
+    assert answer == "Wait for the 50-day SMA."
+    assert calls == ["bad", "good"]
+
+
+def test_ask_followup_ollama_fallback_on_quota(monkeypatch):
+    argv = ["gemini", "-p", "q"]
+    monkeypatch.setattr(gemini, "_command_argv", lambda *a: list(argv))
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: f"/bin/{c}")
+    monkeypatch.setattr(
+        gemini,
+        "_run_command",
+        lambda cmd, timeout, cancel=None: subprocess.CompletedProcess(cmd, 1, "", "429 quota"),
+    )
+    captured = {}
+
+    def ollama(symbol, prompt, cfg, cancel=None):
+        captured["prompt"] = prompt
+        return "[Fallback: local Ollama] Use the 50-day SMA."
+
+    monkeypatch.setattr(gemini, "_ollama_followup", ollama)
+    answer = gemini.ask_followup(
+        "GLD", "VERDICT: WAIT", "Should we wait for the 50-day SMA?", {"ai": {}}
+    )
+    assert "50-day SMA" in answer
+    assert "Should we wait for the 50-day SMA?" in captured["prompt"]
+
+
+def test_ollama_followup_uses_live_snapshot(monkeypatch):
+    monkeypatch.setattr(gemini, "fetch_live_snapshot", lambda symbol: ("Price: 42\nSMA50: 41", ""))
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: "/bin/ollama")
+    captured = {}
+
+    def run(cmd, timeout, cancel=None):
+        captured["prompt"] = cmd[-1]
+        return subprocess.CompletedProcess(cmd, 0, "Answer.", "")
+
+    monkeypatch.setattr(gemini, "_run_command", run)
+    answer = gemini._ollama_followup("GLD", "Question", {"ai": {"ollama_model": "m"}})
+    assert "Answer." in answer
+    assert "Price: 42" in captured["prompt"]
+    assert "Question" in captured["prompt"]
+
+
+def test_ask_followup_command_not_found(monkeypatch):
+    monkeypatch.setattr(gemini, "_command_argv", lambda *a: ["missing", "{prompt}"])
+    monkeypatch.setattr(gemini, "_resolve_command", lambda c: None)
+    monkeypatch.setattr(gemini.shutil, "which", lambda c: None)
+    with pytest.raises(RuntimeError, match="Could not find"):
+        gemini.ask_followup("X", "response", "question", {})
 
 
 def test_parse_analysis_markdown_bold():

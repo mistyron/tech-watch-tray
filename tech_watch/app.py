@@ -71,7 +71,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .config import coerce_int, config_path, data_dir, load_config, save_config
-from .gemini import AnalysisCancelled, AnalysisResult, fetch_live_history, query_gemini
+from .gemini import AnalysisCancelled, AnalysisResult, ask_followup, fetch_live_history, query_gemini
 from .logging_setup import log_path, setup_logging
 from .rules import confirm_buy, startup_check
 
@@ -437,6 +437,50 @@ class AnalysisWorker(threading.Thread):
             self.signals.finished.emit()
 
 
+class FollowupSignals(QObject):
+    done = pyqtSignal(str, str, str, bool)  # symbol, question, answer, ok
+
+
+class FollowupWorker(threading.Thread):
+    def __init__(
+        self,
+        symbol: str,
+        response_text: str,
+        question: str,
+        history: list[tuple[str, str]],
+        cfg: dict[str, Any],
+        signals: FollowupSignals,
+    ):
+        super().__init__(daemon=True)
+        self.symbol = symbol
+        self.response_text = response_text
+        self.question = question
+        self.history = list(history)
+        self.cfg = copy.deepcopy(cfg)
+        self.signals = signals
+
+    def run(self) -> None:
+        ok = True
+        try:
+            answer = ask_followup(
+                self.symbol,
+                self.response_text,
+                self.question,
+                self.cfg,
+                history=self.history,
+            )
+        except AnalysisCancelled:
+            answer = "Follow-up cancelled."
+            ok = False
+        except Exception as e:
+            answer = f"Error: {e}"
+            ok = False
+        try:
+            self.signals.done.emit(self.symbol, self.question, answer, ok)
+        except RuntimeError:
+            pass
+
+
 class ScreenerWorker(threading.Thread):
     def __init__(self, mode: str, min_score: int, limit: int, signals: ScreenerSignals):
         super().__init__(daemon=True)
@@ -566,6 +610,11 @@ class DetailsDialog(QDialog):
         self.cfg = cfg
         self._on_check_symbol = on_check_symbol
         self._tray_app = tray_app
+        self._current_symbol = ""
+        self._followup_history: dict[str, list[tuple[str, str]]] = {}
+        self._followup_thread: FollowupWorker | None = None
+        self._followup_signals = FollowupSignals(self)
+        self._followup_signals.done.connect(self._on_followup_done)
         self.check_status: dict[str, str] = {}
         self._status_since: dict[str, datetime] = {}
         self._check_icon = QIcon.fromTheme("view-refresh")
@@ -655,10 +704,26 @@ class DetailsDialog(QDialog):
         self.detail_tabs = QTabWidget()
         self.summary_box = QPlainTextEdit()
         self.summary_box.setReadOnly(True)
+        response_page = QWidget()
+        response_layout = QVBoxLayout(response_page)
         self.response_box = QPlainTextEdit()
         self.response_box.setReadOnly(True)
+        response_layout.addWidget(self.response_box, 2)
+        self.followup_box = QPlainTextEdit()
+        self.followup_box.setReadOnly(True)
+        self.followup_box.setPlaceholderText("Ask a follow-up question about this AI response.")
+        response_layout.addWidget(self.followup_box, 1)
+        followup_row = QHBoxLayout()
+        self.followup_input = QLineEdit()
+        self.followup_input.setPlaceholderText("e.g. Which level should I watch before adding?")
+        self.followup_send = QPushButton("Ask")
+        self.followup_input.returnPressed.connect(self._send_followup)
+        self.followup_send.clicked.connect(self._send_followup)
+        followup_row.addWidget(self.followup_input, 1)
+        followup_row.addWidget(self.followup_send)
+        response_layout.addLayout(followup_row)
         self.detail_tabs.addTab(self.summary_box, "Summary")
-        self.detail_tabs.addTab(self.response_box, "AI response")
+        self.detail_tabs.addTab(response_page, "AI response")
         symbol_layout.addWidget(self.detail_tabs)
         self.tabs.addTab(symbol_page, "Security details")
 
@@ -969,6 +1034,7 @@ class DetailsDialog(QDialog):
         else:
             self.summary_box.setPlainText("No securities configured.")
             self.response_box.setPlainText("")
+            self._set_followup_enabled(False)
         self._update_status_bar()
         if symbol:
             self.tabs.setCurrentIndex(2)
@@ -1277,11 +1343,15 @@ class DetailsDialog(QDialog):
 
     def _load_symbol(self, symbol: str) -> None:
         symbol = (symbol or "").strip().upper()
+        if symbol != self._current_symbol:
+            self._current_symbol = symbol
+            self._render_followups()
         results = self.cfg.get("last_results") if isinstance(self.cfg.get("last_results"), dict) else {}
         data = results.get(symbol) or {}
         if not data:
             self.summary_box.setPlainText(f"Symbol: {symbol}\n\nNo analysis yet. Run 'Check all now' from the tray menu.")
             self.response_box.setPlainText("")
+            self._set_followup_enabled(False)
             return
         verdict = data.get("verdict", "—")
         summary = data.get("summary", "")
@@ -1309,6 +1379,53 @@ class DetailsDialog(QDialog):
             text += f"\nError:\n{error}\n"
         self.summary_box.setPlainText(text)
         self.response_box.setPlainText(full)
+        self._set_followup_enabled(bool(full))
+
+    def _set_followup_enabled(self, enabled: bool) -> None:
+        can_ask = enabled and self._followup_thread is None
+        self.followup_input.setEnabled(can_ask)
+        self.followup_send.setEnabled(can_ask)
+
+    def _render_followups(self) -> None:
+        history = self._followup_history.get(self._current_symbol, [])
+        lines = []
+        for question, answer in history:
+            lines += [f"You: {question}", f"AI: {answer}", ""]
+        self.followup_box.setPlainText("\n".join(lines).rstrip())
+        self.followup_box.moveCursor(QTextCursor.MoveOperation.End)
+
+    def _send_followup(self) -> None:
+        question = self.followup_input.text().strip()
+        if not question or self._followup_thread is not None:
+            return
+        response = self.response_box.toPlainText().strip()
+        if not self._current_symbol or not response:
+            self.followup_box.setPlainText("No AI response available to ask about yet.")
+            return
+        self.followup_input.clear()
+        self._set_followup_enabled(False)
+        self.followup_send.setText("Asking…")
+        self._followup_thread = FollowupWorker(
+            self._current_symbol,
+            response,
+            question,
+            self._followup_history.get(self._current_symbol, []),
+            self.cfg,
+            self._followup_signals,
+        )
+        self._followup_thread.start()
+
+    def _on_followup_done(self, symbol: str, question: str, answer: str, ok: bool) -> None:
+        self._followup_thread = None
+        self.followup_send.setText("Ask")
+        self._set_followup_enabled(bool(self.response_box.toPlainText().strip()))
+        if ok:
+            self._followup_history.setdefault(symbol, []).append((question, answer))
+            if symbol == self._current_symbol:
+                self._render_followups()
+        elif symbol == self._current_symbol:
+            self.followup_box.appendPlainText(f"You: {question}\nAI: {answer}")
+        self.followup_input.setFocus()
 
 
 class SettingsDialog(QDialog):

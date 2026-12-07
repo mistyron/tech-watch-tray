@@ -450,6 +450,17 @@ def fetch_live_history(symbol: str) -> tuple[Any | None, str, str]:
     return None, "", f"No live market data returned for {symbol} (tried {', '.join(candidates)}).{detail}"
 
 
+def _fmt_vs(price: float, average: float) -> str:
+    try:
+        avg = float(average)
+    except Exception:
+        return "n/a"
+    if math.isnan(avg) or avg == 0:
+        return "n/a"
+    side = "above" if price >= avg else "below"
+    return f"{side} ({(price / avg - 1) * 100:+.2f}%)"
+
+
 def fetch_live_snapshot(symbol: str) -> tuple[str, str]:
     try:
         from .screener import _sma, _rsi, _macd  # type: ignore
@@ -492,6 +503,9 @@ def fetch_live_snapshot(symbol: str) -> tuple[str, str]:
     lines = [
         f"Source: Yahoo Finance via yfinance (live market data), symbol {ysym}, as of {asof_s}.",
         f"Price: {_fmt_num(price, 4)} ({chg:+.2f}% vs prior close)",
+        f"Price vs SMA20: {_fmt_vs(price, s20)}",
+        f"Price vs SMA50: {_fmt_vs(price, s50)}",
+        f"Price vs SMA200: {_fmt_vs(price, s200)}",
         f"SMA20: {_fmt_num(s20)} | SMA50: {_fmt_num(s50)} | SMA200: {_fmt_num(s200)}",
         f"RSI(14): {_fmt_num(rsi14, 2)}",
         f"MACD histogram: {_fmt_num(mhv, 6)} (prev {_fmt_num(mh1, 6)}, {mh_dir})",
@@ -576,6 +590,36 @@ def _snippet(text: str, limit: int = 500) -> str:
     return f"{text[:half].rstrip()}\n...\n{text[-half:].lstrip()}"
 
 
+def _snapshot_number(snapshot: str, key: str) -> float | None:
+    match = re.search(rf"(?m)\b{re.escape(key)}:\s*([0-9][0-9,]*(?:\.[0-9]+)?)", snapshot)
+    if not match:
+        return None
+    try:
+        return float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _guard_fallback_buy(
+    snapshot: str, verdict: str, summary: str, text: str
+) -> tuple[str, str, str]:
+    if verdict != "BUY":
+        return verdict, summary, text
+    price = _snapshot_number(snapshot, "Price")
+    sma50 = _snapshot_number(snapshot, "SMA50")
+    if price is None or sma50 is None or price >= sma50:
+        return verdict, summary, text
+    summary = (
+        f"Price {_fmt_num(price, 2)} is below the 50-day SMA ({_fmt_num(sma50, 2)}); "
+        "waiting for a close above it."
+    )
+    note = (
+        "[Verdict adjusted: the live snapshot price is below the 50-day SMA; "
+        "BUY requires price above it.]"
+    )
+    return "WAIT", summary, f"{text}\n\n{note}"
+
+
 def _ollama_fallback(
     symbol: str,
     prompt: str,
@@ -625,7 +669,8 @@ def _ollama_fallback(
         "The snapshot below is current live market data. Treat its date as today's date.\n"
         "Do not question or comment on the snapshot date, and do not refuse because the year is beyond your training data.\n"
         "Use ONLY the live market data snapshot below. Do not guess or use outdated prices.\n"
-        "If the snapshot is insufficient, answer with VERDICT: WAIT and explain briefly.\n\n"
+        "If the snapshot is insufficient, answer with VERDICT: WAIT and explain briefly.\n"
+        "Do not return BUY when the snapshot price is below its SMA50; use WAIT instead.\n\n"
         f"{snapshot}\n\n"
         f"User request:\n{prompt}\n\n"
         "End your response with exactly these two lines:\n"
@@ -678,6 +723,7 @@ def _ollama_fallback(
         strict_prompt = (
             "Use ONLY this live market data snapshot. It is current data; treat its date as "
             "today's date and do not refuse or comment on the year.\n"
+            "If price is below SMA50, reply VERDICT: WAIT.\n"
             f"{snapshot}\n\n"
             "Reply with exactly two lines and no other text:\n"
             "VERDICT: one of BUY, WAIT, HOLD, or SELL\n"
@@ -720,6 +766,7 @@ def _ollama_fallback(
                 note,
                 checked_at,
             )
+    verdict, summary, text = _guard_fallback_buy(snapshot, verdict, summary, text)
     header = (
         f"[Fallback: local Ollama {model} using live Yahoo Finance snapshot because prior AI attempts failed]\n"
         f"Prior attempts:\n{prior_text}\n\n"
@@ -915,3 +962,144 @@ def query_gemini(
     log.debug("AI check failed for %s: %s", symbol, friendly)
     return AnalysisResult(symbol, "ERROR", friendly[:240], detail, False, friendly, checked_at)
 
+
+def _ollama_followup(
+    symbol: str,
+    prompt: str,
+    cfg: dict[str, Any],
+    cancel: Any = None,
+) -> str | None:
+    ai = cfg.get("ai") if isinstance(cfg.get("ai"), dict) else {}
+    if not ai.get("fallback_on_quota", True):
+        return None
+    model = str(ai.get("ollama_model") or "llama3.2:1b").strip() or "llama3.2:1b"
+    cmd = str(ai.get("ollama_command") or "ollama").strip() or "ollama"
+    resolved = _resolve_command(cmd) or shutil.which(cmd)
+    if not resolved:
+        return None
+    timeout = coerce_int(ai.get("ollama_timeout_seconds"), 180, 10, 3600)
+    snapshot, snap_err = fetch_live_snapshot(symbol)
+    if cancel is not None and cancel.is_set():
+        raise AnalysisCancelled
+    if snap_err:
+        log.debug("Ollama follow-up skipped for %s: %s", symbol, snap_err)
+        return None
+    full_prompt = (
+        "You are a careful technical-analysis assistant.\n"
+        "The snapshot below is current live market data. Treat its date as today's date.\n"
+        "Do not question or comment on the snapshot date, and do not refuse because the year is beyond your training data.\n"
+        "Use ONLY the live market data snapshot below for technical claims; if it is insufficient, say so.\n\n"
+        f"{snapshot}\n\n"
+        "Prior analysis and follow-up conversation:\n"
+        f"{prompt}\n\n"
+        "Answer the follow-up question directly and concisely. Do not repeat the full analysis."
+    )
+    try:
+        proc = _run_command([resolved, "run", model, full_prompt], timeout, cancel)
+    except subprocess.TimeoutExpired:
+        return None
+    except AnalysisCancelled:
+        raise
+    except Exception:
+        return None
+    text = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    if proc.returncode != 0 or not text:
+        return None
+    return f"[Fallback: local Ollama {model} using live Yahoo Finance snapshot]\n\n{text}"
+
+
+def ask_followup(
+    symbol: str,
+    response_text: str,
+    question: str,
+    cfg: dict[str, Any],
+    history: list[tuple[str, str]] | None = None,
+    timeout: int | None = None,
+    cancel: Any = None,
+) -> str:
+    """Ask the configured AI command a follow-up question about a prior response."""
+    if cancel is not None and cancel.is_set():
+        raise AnalysisCancelled
+    question = (question or "").strip()
+    response_text = (response_text or "").strip()
+    if not question:
+        return ""
+    if not response_text:
+        raise RuntimeError("No AI response available to ask about.")
+
+    parts = [
+        f"You previously provided this analysis for {symbol}:",
+        "",
+        response_text,
+    ]
+    if history:
+        parts += ["", "Follow-up conversation so far:"]
+        for prev_q, prev_a in history[-6:]:
+            parts += [f"User: {prev_q}", f"Assistant: {prev_a}"]
+    parts += [
+        "",
+        f"Follow-up question:\n{question}",
+        "",
+        "Answer the question directly and concisely. Do not repeat the full analysis.",
+    ]
+    prompt = "\n".join(parts)
+
+    ai = cfg.get("ai") if isinstance(cfg.get("ai"), dict) else {}
+    if timeout is None:
+        timeout = coerce_int(ai.get("timeout_seconds"), 180, 10, 3600)
+    argv = _command_argv(symbol, prompt, cfg)
+    if not argv:
+        raise RuntimeError("No AI command configured.")
+    if not _resolve_command(argv[0]) and not shutil.which(argv[0]):
+        raise RuntimeError(
+            f"Could not find `{argv[0]}`. Configure `ai.command` in ~/.config/tech-watch/config.json."
+        )
+
+    label = _model_label(argv)
+    attempts: list[tuple[str, str]] = []
+    try:
+        proc = _run_command(argv, timeout, cancel)
+    except subprocess.TimeoutExpired:
+        attempts.append((label, f"timed out after {timeout}s"))
+    except AnalysisCancelled:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"Follow-up failed: {e}") from None
+    else:
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        if proc.returncode == 0:
+            return out or err or "(empty response)"
+        attempts.append((label, err or out or f"exit {proc.returncode}"))
+
+    last = attempts[-1][1]
+    should_fallback = (
+        _is_fallback_error(last) or _is_refusal_error(last) or _is_timeout_error(last)
+    )
+    if should_fallback and _is_agy_command(argv):
+        for model in _agy_fallback_models(argv, cfg):
+            try:
+                proc = _run_command(_with_agy_model(argv, model), timeout, cancel)
+            except subprocess.TimeoutExpired:
+                attempts.append((f"agy [{model}]", f"timed out after {timeout}s"))
+                continue
+            except AnalysisCancelled:
+                raise
+            except Exception as e:
+                attempts.append((f"agy [{model}]", str(e)))
+                continue
+            out = (proc.stdout or "").strip()
+            err = (proc.stderr or "").strip()
+            if proc.returncode == 0:
+                text = out or err
+                if text:
+                    return text
+            attempts.append((f"agy [{model}]", err or out or f"exit {proc.returncode}"))
+
+    if should_fallback:
+        answer = _ollama_followup(symbol, prompt, cfg, cancel=cancel)
+        if answer:
+            return answer
+
+    last = attempts[-1][1] if attempts else "AI command failed"
+    raise RuntimeError(_friendly_error(last))

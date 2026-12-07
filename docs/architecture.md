@@ -8,7 +8,7 @@ reached through subprocesses or HTTP.
 %%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 36}}}%%
 flowchart TB
     UI["app.py — PyQt6 tray process<br/>tray menu · QTimer scheduler · dialogs<br/>TerminalPanel (live logs)"]
-    WORK["Worker threads<br/>AnalysisWorker · ScreenerWorker"]
+    WORK["Worker threads<br/>AnalysisWorker · ScreenerWorker · FollowupWorker"]
     AI["gemini.py<br/>render prompt · run ai.command<br/>parse VERDICT / SUMMARY"]
     RULES["rules.py<br/>BUY confirmation · startup due"]
     AUTH["agy_auth.py<br/>auth-error detection"]
@@ -58,11 +58,11 @@ flowchart TB
 Solid arrows are requests; dashed arrows are responses.
 
 - **app.py — PyQt6 tray process**: all UI (tray icon/menu, dialogs, TerminalPanel) plus scheduling and result display.
-- **Worker threads**: run AI checks, the add-capital gate, and screener scans off the GUI thread; they have no UI and report back via Qt signals.
-- **gemini.py**: builds the prompt, runs the configured AI command, and parses `VERDICT`/`SUMMARY`.
+- **Worker threads**: run AI checks, follow-up questions, the add-capital gate, and screener scans off the GUI thread; they have no UI and report back via Qt signals.
+- **gemini.py**: builds prompts, runs the configured AI command, parses `VERDICT`/`SUMMARY`, and answers follow-up questions about a stored response.
 - **rules.py**: pure workflow rules: the three-BUY confirmation streak and the startup due-time / next-interval decision.
 - **agy_auth.py**: detects auth errors so the app can report or recover from them.
-- **Fallback chain**: tries other `agy` models, then a local Ollama model using live data.
+- **Fallback chain**: tries other `agy` models, then a local Ollama model using live data. The local fallback reports `WAIT` instead of `BUY` when the snapshot price is below the 50-day SMA.
 - **screener.py**: builds the TSX universe, downloads price history, and scores technicals.
 - **AI CLI or Ollama**: external processes/servers that produce the analysis.
 - **Yahoo Finance · TSX lists**: market data and index constituents fetched over HTTPS.
@@ -96,6 +96,8 @@ Solid arrows are requests; dashed arrows are responses.
    block the AI result. If Yahoo has moved a symbol to a new ticker, the
    download prefers a candidate with enough bars and otherwise follows Yahoo's
    `prevTicker` link to the new symbol.
+
+The **Security details → AI response** tab keeps the stored response and a per-symbol follow-up conversation. Sending a question starts a short-lived `FollowupWorker`, which calls `ask_followup()` with the prior response and conversation, runs the same configured `ai.command`, and appends the answer to the dialog. Quota/refusal/timeout failures try the other `agy` models, then the local Ollama fallback with a live snapshot; the conversation lives only in the open dialog.
 
 The screener is independent of the AI path: it scrapes the TSX constituent
 list, downloads daily history in batches with `yfinance`, computes SMA/EMA/RSI/
