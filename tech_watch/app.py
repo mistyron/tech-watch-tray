@@ -715,7 +715,9 @@ class DetailsDialog(QDialog):
         response_layout.addWidget(self.followup_box, 1)
         followup_row = QHBoxLayout()
         self.followup_input = QLineEdit()
-        self.followup_input.setPlaceholderText("e.g. Which level should I watch before adding?")
+        self._followup_hint = "e.g. Which level should I watch before adding?"
+        self.followup_input.setPlaceholderText(self._followup_hint)
+        self.followup_input.installEventFilter(self)
         self.followup_send = QPushButton("Ask")
         self.followup_input.returnPressed.connect(self._send_followup)
         self.followup_send.clicked.connect(self._send_followup)
@@ -1380,6 +1382,16 @@ class DetailsDialog(QDialog):
         self.summary_box.setPlainText(text)
         self.response_box.setPlainText(full)
         self._set_followup_enabled(bool(full))
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.followup_input and event.type() in (
+            QEvent.Type.FocusIn,
+            QEvent.Type.FocusOut,
+        ):
+            # Hide the hint while the field has the cursor, restore it when empty.
+            focused = event.type() == QEvent.Type.FocusIn
+            self.followup_input.setPlaceholderText("" if focused else self._followup_hint)
+        return super().eventFilter(obj, event)
 
     def _set_followup_enabled(self, enabled: bool) -> None:
         can_ask = enabled and self._followup_thread is None

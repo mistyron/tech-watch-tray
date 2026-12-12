@@ -542,6 +542,29 @@ def test_details_dialog_followup_question(qapp, monkeypatch):
     dlg.close()
 
 
+def test_details_dialog_followup_hint_clears_on_focus(qapp):
+    cfg = {
+        "symbols": ["A.TO"],
+        "last_results": {"A.TO": {"verdict": "WAIT", "summary": "s", "full_text": "response"}},
+    }
+    dlg = app_mod.DetailsDialog(cfg)
+    dlg.show()
+    dlg.tabs.setCurrentIndex(2)
+    dlg.detail_tabs.setCurrentIndex(1)
+    qapp.processEvents()
+    hint = dlg.followup_input.placeholderText()
+    assert hint
+
+    dlg.followup_input.setFocus()
+    qapp.processEvents()
+    assert dlg.followup_input.placeholderText() == ""
+
+    dlg.symbol_box.setFocus()
+    qapp.processEvents()
+    assert dlg.followup_input.placeholderText() == hint
+    dlg.close()
+
+
 def test_details_dialog_followup_disabled_without_response(qapp):
     dlg = app_mod.DetailsDialog({"symbols": ["A.TO"], "last_results": {}})
     assert not dlg.followup_input.isEnabled()
