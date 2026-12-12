@@ -49,6 +49,7 @@ DEFAULT_CONFIG = {
     "details_size": [940, 660],
     "details_pos": None,
     "details_maximized": False,
+    "entry_rules": {},
     "last_results": {},
 }
 
@@ -131,6 +132,15 @@ def load_config() -> dict[str, Any]:
             if symbol and symbol not in symbols:
                 symbols.append(symbol)
         merged["symbols"] = symbols
+    entry_rules = merged.get("entry_rules")
+    if not isinstance(entry_rules, dict):
+        merged["entry_rules"] = {}
+    else:
+        merged["entry_rules"] = {
+            str(target).strip().upper(): ruleset
+            for target, ruleset in entry_rules.items()
+            if str(target).strip() and isinstance(ruleset, list)
+        }
     if not isinstance(merged.get("last_results"), dict):
         merged["last_results"] = {}
     else:

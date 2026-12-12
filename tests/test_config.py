@@ -216,6 +216,34 @@ def test_load_config_ui_geometry_and_settings(monkeypatch, tmp_path):
     assert loaded["details_maximized"] is False
 
 
+def test_load_config_normalizes_entry_rules(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    config.config_dir()
+    config.config_path().write_text(
+        json.dumps(
+            {
+                "entry_rules": {
+                    " qqi.to ": [{"symbol": "QQQ", "type": "below_sma", "period": 200}],
+                    "": [{"type": "close_range", "min": 1, "max": 2}],
+                    "bad": "not-a-list",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = config.load_config()
+    assert loaded["entry_rules"] == {
+        "QQI.TO": [{"symbol": "QQQ", "type": "below_sma", "period": 200}]
+    }
+
+
+def test_load_config_replaces_non_object_entry_rules(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    config.config_dir()
+    config.config_path().write_text(json.dumps({"entry_rules": ["oops"]}), encoding="utf-8")
+    assert config.load_config()["entry_rules"] == {}
+
+
 def test_load_config_normalizes_symbols_and_result_keys(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     config.config_dir()

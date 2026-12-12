@@ -43,6 +43,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -73,7 +74,7 @@ from PyQt6.QtWidgets import (
 from .config import coerce_int, config_path, data_dir, load_config, save_config
 from .gemini import AnalysisCancelled, AnalysisResult, ask_followup, fetch_live_history, query_gemini
 from .logging_setup import log_path, setup_logging
-from .rules import confirm_buy, startup_check
+from .rules import apply_entry_rules, confirm_buy, startup_check
 
 log = logging.getLogger(__name__)
 
@@ -100,6 +101,24 @@ def _add_capital_text(gate: dict[str, Any]) -> str:
         head += f" ({chg:+.2f}%)"
     reasons = gate.get("reasons") if isinstance(gate.get("reasons"), list) else []
     return "\n".join([head] + [f"- {r}" for r in reasons[:3]])
+
+
+def _entry_rule_text(rule: dict[str, Any], target: str) -> str:
+    kind = str(rule.get("type") or "").strip().lower()
+    if kind == "ai_verdict":
+        return f"AI verdict is {str(rule.get('value') or 'BUY').strip().upper()}"
+    symbol = str(rule.get("symbol") or target).strip().upper()
+    if kind in {"below_sma", "above_sma"}:
+        side = "below" if kind == "below_sma" else "above"
+        period = coerce_int(rule.get("period"), 200, 2, 500)
+        min_days = coerce_int(rule.get("min_days"), 1, 1, 250)
+        max_days = coerce_int(rule.get("max_days"), 0, 0, 250)
+        window = f">= {min_days}d" if not max_days else f"{min_days}-{max_days}d"
+        suffix = ", then SELL" if str(rule.get("on_expiry") or "").lower() == "sell" else ""
+        return f"{symbol}: price {side} SMA{period} for {window}{suffix}"
+    if kind == "close_range":
+        return f"{symbol}: close in {rule.get('min', '?')}-{rule.get('max', '?')}"
+    return f"{symbol}: {kind or 'invalid rule'}"
 
 
 def _fmt_elapsed(started_at: datetime | None, now: datetime | None = None) -> str:
@@ -369,6 +388,7 @@ class AnalysisWorker(threading.Thread):
         self.cfg = copy.deepcopy(cfg)
         self.signals = signals
         self._cancel = threading.Event()
+        self._entry_history: dict[str, Any] = {}
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -388,6 +408,41 @@ class AnalysisWorker(threading.Thread):
         except Exception as e:
             log.warning("Technical add-capital check failed for %s: %s", symbol, e)
             return {"error": str(e)}
+
+    def _assess_entry_rules(self, symbol: str, ai_verdict: str) -> dict[str, Any] | None:
+        rules_by_symbol = self.cfg.get("entry_rules")
+        rules = rules_by_symbol.get(symbol) if isinstance(rules_by_symbol, dict) else None
+        if not isinstance(rules, list) or not rules:
+            return None
+        active = [
+            rule for rule in rules
+            if not (isinstance(rule, dict) and rule.get("enabled") is False)
+        ]
+        if not active:
+            return None
+        try:
+            from .entry_rules import evaluate_entry_rules
+
+            refs = {
+                str(rule.get("symbol") or symbol).strip().upper()
+                for rule in active
+                if isinstance(rule, dict) and str(rule.get("type") or "").lower() != "ai_verdict"
+            }
+            history: dict[str, Any] = {}
+            for ref in refs:
+                if ref not in self._entry_history:
+                    try:
+                        df, _ysym, err = fetch_live_history(ref)
+                    except Exception as e:
+                        df, err = None, str(e)
+                    if err:
+                        log.warning("Entry-rule data for %s unavailable: %s", ref, err)
+                    self._entry_history[ref] = df
+                history[ref] = self._entry_history[ref]
+            return evaluate_entry_rules(symbol, active, history, ai_verdict)
+        except Exception as e:
+            log.warning("Entry-rule check failed for %s: %s", symbol, e)
+            return {"passed": False, "sell": False, "lines": [f"check unavailable: {e}"]}
 
     def run(self) -> None:
         def progress(detail: str, sym: str = "") -> None:
@@ -419,6 +474,7 @@ class AnalysisWorker(threading.Thread):
                 if isinstance(result, AnalysisResult):
                     progress("checking price/technicals", symbol)
                     result.add_capital = self._assess_add_capital(symbol)
+                    result.entry_checks = self._assess_entry_rules(symbol, result.verdict)
                     if result.ok:
                         log.info("Check completed for %s: %s", symbol, result.verdict)
                     else:
@@ -602,6 +658,221 @@ class ManageSymbolsDialog(QDialog):
         return self.cfg
 
 
+class EntryRuleDialog(QDialog):
+    """Edit a single per-security entry condition."""
+
+    def __init__(self, target: str, rule: dict[str, Any] | None = None, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowIcon(_tray_icon("idle"))
+        self.setWindowTitle("Tech Watch Tray - Entry condition")
+        self.target = target
+        self._enabled = bool((rule or {}).get("enabled", True))
+        self.resize(460, 320)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.type_box = QComboBox()
+        self.type_box.addItem("AI verdict is BUY", "ai_verdict")
+        self.type_box.addItem("Price below SMA", "below_sma")
+        self.type_box.addItem("Price above SMA", "above_sma")
+        self.type_box.addItem("Close in range", "close_range")
+        form.addRow("Condition:", self.type_box)
+        self.symbol_edit = QLineEdit(str((rule or {}).get("symbol") or ""))
+        self.symbol_edit.setPlaceholderText(f"default: {target}")
+        form.addRow("Symbol:", self.symbol_edit)
+        layout.addLayout(form)
+
+        self.sma_box = QGroupBox("SMA window")
+        sma_form = QFormLayout(self.sma_box)
+        self.period = QSpinBox()
+        self.period.setRange(2, 500)
+        self.period.setValue(coerce_int((rule or {}).get("period"), 200, 2, 500))
+        self.min_days = QSpinBox()
+        self.min_days.setRange(1, 250)
+        self.min_days.setValue(coerce_int((rule or {}).get("min_days"), 1, 1, 250))
+        self.max_days = QSpinBox()
+        self.max_days.setRange(0, 250)
+        self.max_days.setSpecialValueText("no limit")
+        self.max_days.setValue(coerce_int((rule or {}).get("max_days"), 0, 0, 250))
+        self.on_expiry = QCheckBox("Force SELL after the window (inverse ETF exit)")
+        self.on_expiry.setChecked(str((rule or {}).get("on_expiry") or "").lower() == "sell")
+        sma_form.addRow("SMA period:", self.period)
+        sma_form.addRow("Min days:", self.min_days)
+        sma_form.addRow("Max days:", self.max_days)
+        sma_form.addRow("", self.on_expiry)
+        layout.addWidget(self.sma_box)
+
+        self.range_box = QGroupBox("Close range")
+        range_form = QFormLayout(self.range_box)
+        self.range_low = QDoubleSpinBox()
+        self.range_low.setRange(-1_000_000.0, 1_000_000.0)
+        self.range_low.setDecimals(2)
+        low = (rule or {}).get("min")
+        self.range_low.setValue(float(low) if isinstance(low, (int, float)) else 0.0)
+        self.range_high = QDoubleSpinBox()
+        self.range_high.setRange(-1_000_000.0, 1_000_000.0)
+        self.range_high.setDecimals(2)
+        high = (rule or {}).get("max")
+        self.range_high.setValue(float(high) if isinstance(high, (int, float)) else 0.0)
+        range_form.addRow("Low:", self.range_low)
+        range_form.addRow("High:", self.range_high)
+        layout.addWidget(self.range_box)
+        layout.addStretch(1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        kind = str((rule or {}).get("type") or "below_sma").strip().lower()
+        index = self.type_box.findData(kind)
+        if index >= 0:
+            self.type_box.setCurrentIndex(index)
+        self.type_box.currentIndexChanged.connect(self._sync_type)
+        self._sync_type()
+
+    def _sync_type(self) -> None:
+        kind = str(self.type_box.currentData() or "")
+        self.symbol_edit.setEnabled(kind != "ai_verdict")
+        self.sma_box.setVisible(kind in {"below_sma", "above_sma"})
+        self.range_box.setVisible(kind == "close_range")
+        self.adjustSize()
+
+    def _accept(self) -> None:
+        kind = str(self.type_box.currentData() or "")
+        if kind in {"below_sma", "above_sma"}:
+            if self.max_days.value() and self.min_days.value() > self.max_days.value():
+                QMessageBox.warning(self, "Entry condition", "Min days cannot be greater than max days.")
+                return
+            if not self.max_days.value() and self.on_expiry.isChecked():
+                QMessageBox.warning(self, "Entry condition", "Set max days to use the SELL exit.")
+                return
+        if kind == "close_range" and self.range_low.value() > self.range_high.value():
+            QMessageBox.warning(self, "Entry condition", "Low must not be greater than high.")
+            return
+        self.accept()
+
+    def result_rule(self) -> dict[str, Any]:
+        kind = str(self.type_box.currentData() or "")
+        rule: dict[str, Any] = {"type": kind, "enabled": self._enabled}
+        if kind == "ai_verdict":
+            rule["value"] = "BUY"
+            return rule
+        rule["symbol"] = self.symbol_edit.text().strip().upper() or self.target
+        if kind in {"below_sma", "above_sma"}:
+            rule["period"] = self.period.value()
+            rule["min_days"] = self.min_days.value()
+            rule["max_days"] = self.max_days.value()
+            if self.on_expiry.isChecked():
+                rule["on_expiry"] = "sell"
+        else:
+            rule["min"] = round(self.range_low.value(), 2)
+            rule["max"] = round(self.range_high.value(), 2)
+        return rule
+
+
+class EntryRulesDialog(QDialog):
+    """Manage the conditions attached to one security."""
+
+    def __init__(self, symbol: str, rules: list[Any], parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowIcon(_tray_icon("idle"))
+        self.setWindowTitle(f"Tech Watch Tray - Entry conditions for {symbol}")
+        self.symbol = symbol
+        self._rules = [dict(rule) for rule in rules if isinstance(rule, dict)]
+        self._rendering = False
+        self.resize(640, 380)
+
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "All enabled conditions must pass to show BUY. A condition set to force SELL "
+            "after its window, or an AI-verdict condition that sees SELL, overrides BUY. "
+            "Changes apply on the next check."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["On", "Symbol", "Condition"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table)
+
+        row = QHBoxLayout()
+        add_btn = QPushButton("Add...")
+        edit_btn = QPushButton("Edit...")
+        remove_btn = QPushButton("Remove")
+        row.addWidget(add_btn)
+        row.addWidget(edit_btn)
+        row.addWidget(remove_btn)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+
+        add_btn.clicked.connect(self.add_rule)
+        edit_btn.clicked.connect(self.edit_rule)
+        remove_btn.clicked.connect(self.remove_rule)
+        self.table.cellDoubleClicked.connect(lambda _row, _col: self.edit_rule())
+        self.table.itemChanged.connect(self._toggle_rule)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        self._render()
+
+    def _render(self) -> None:
+        self._rendering = True
+        self.table.setRowCount(len(self._rules))
+        for row, rule in enumerate(self._rules):
+            check = QTableWidgetItem()
+            check.setFlags(
+                Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            )
+            check.setCheckState(
+                Qt.CheckState.Checked if rule.get("enabled") is not False else Qt.CheckState.Unchecked
+            )
+            self.table.setItem(row, 0, check)
+            symbol_text = "—" if rule.get("type") == "ai_verdict" else str(rule.get("symbol") or self.symbol)
+            self.table.setItem(row, 1, QTableWidgetItem(symbol_text))
+            self.table.setItem(row, 2, QTableWidgetItem(_entry_rule_text(rule, self.symbol)))
+        self._rendering = False
+        self.table.resizeColumnToContents(0)
+        self.table.resizeColumnToContents(1)
+
+    def _toggle_rule(self, item: QTableWidgetItem) -> None:
+        if self._rendering or item.column() != 0:
+            return
+        if 0 <= item.row() < len(self._rules):
+            self._rules[item.row()]["enabled"] = item.checkState() == Qt.CheckState.Checked
+
+    def add_rule(self) -> None:
+        dlg = EntryRuleDialog(self.symbol, None, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._rules.append(dlg.result_rule())
+            self._render()
+
+    def edit_rule(self) -> None:
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self._rules):
+            return
+        dlg = EntryRuleDialog(self.symbol, self._rules[row], self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._rules[row] = dlg.result_rule()
+            self._render()
+
+    def remove_rule(self) -> None:
+        row = self.table.currentRow()
+        if 0 <= row < len(self._rules):
+            del self._rules[row]
+            self._render()
+
+    def result_rules(self) -> list[dict[str, Any]]:
+        return [dict(rule) for rule in self._rules]
+
+
 class DetailsDialog(QDialog):
     def __init__(self, cfg: dict[str, Any], current_symbol: str | None = None, parent: QWidget | None = None,
                  on_check_symbol: Callable[[str], None] | None = None, tray_app: Any = None):
@@ -660,6 +931,8 @@ class DetailsDialog(QDialog):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.overview_table.cellDoubleClicked.connect(self._open_symbol_from_overview)
+        self.overview_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.overview_table.customContextMenuRequested.connect(self._overview_context_menu)
         self.tabs.addTab(self.overview_table, "Overview")
 
         add_page = QWidget()
@@ -1347,6 +1620,46 @@ class DetailsDialog(QDialog):
             self.symbol_box.setCurrentText(symbol)
             self.tabs.setCurrentIndex(2)
 
+    def _overview_context_menu(self, pos) -> None:
+        row = self.overview_table.rowAt(pos.y())
+        item = self.overview_table.item(row, 1) if row >= 0 else None
+        if item is None:
+            return
+        symbol = item.text().strip().upper()
+        if not symbol:
+            return
+        menu = QMenu(self)
+        entry_action = menu.addAction("Entry conditions...")
+        entry_action.triggered.connect(lambda: self._edit_entry_rules(symbol))
+        menu.exec(self.overview_table.viewport().mapToGlobal(pos))
+
+    def _edit_entry_rules(self, symbol: str) -> None:
+        rules_by_symbol = self.cfg.get("entry_rules")
+        rules = rules_by_symbol.get(symbol, []) if isinstance(rules_by_symbol, dict) else []
+        dlg = EntryRulesDialog(symbol, rules, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        result = dlg.result_rules()
+        if not isinstance(rules_by_symbol, dict):
+            rules_by_symbol = {}
+            self.cfg["entry_rules"] = rules_by_symbol
+        if result:
+            rules_by_symbol[symbol] = result
+        else:
+            rules_by_symbol.pop(symbol, None)
+        tray = self._tray_app
+        if tray is not None:
+            if isinstance(getattr(tray, "cfg", None), dict):
+                tray.cfg["entry_rules"] = copy.deepcopy(rules_by_symbol)
+            save = getattr(tray, "_save", None)
+            if save is not None:
+                save()
+        results = self.cfg.get("last_results")
+        if isinstance(results, dict) and isinstance(results.get(symbol), dict):
+            results[symbol].pop("entry_checks", None)
+        self._load_symbol(symbol)
+        log.info("Saved %d entry condition(s) for %s", len(result), symbol)
+
     def _open_symbol_from_add_capital(self, row: int, _col: int) -> None:
         item = self.add_table.item(row, 1)
         if not item:
@@ -1412,10 +1725,32 @@ class DetailsDialog(QDialog):
             if isinstance(price, (int, float)):
                 add_text += f" @ {price:,.2f}"
             add_text += "\n"
+        checks = data.get("entry_checks") if isinstance(data.get("entry_checks"), dict) else {}
+        entry_text = ""
+        if checks:
+            if checks.get("sell"):
+                status = "exit signal"
+            else:
+                status = "met" if checks.get("passed") else "not met"
+            lines = [str(line) for line in (checks.get("lines") or []) if str(line).strip()]
+            entry_text = f"Entry conditions: {status}\n" + "".join(f"  {line}\n" for line in lines)
+            if lines:
+                entry_text += "\n"
+        else:
+            rules_by_symbol = self.cfg.get("entry_rules")
+            rules = rules_by_symbol.get(symbol) if isinstance(rules_by_symbol, dict) else None
+            active = [
+                rule for rule in rules
+                if isinstance(rule, dict) and rule.get("enabled") is not False
+            ] if isinstance(rules, list) else []
+            if active:
+                rows = "".join(f"  {_entry_rule_text(rule, symbol)}\n" for rule in active)
+                entry_text = f"Entry conditions: pending next check\n{rows}\n"
         text = (
             f"Symbol: {symbol}\n"
             f"Verdict: {verdict}\n"
             f"{add_text}"
+            f"{entry_text}"
             f"Checked: {checked}\n\n"
             f"Summary:\n{summary}\n"
         )
@@ -2183,6 +2518,7 @@ class TrayApp(QObject):
             previous = {}
         raw_verdict = (result_obj.verdict or "").upper()
         verdict, summary, buy_streak = confirm_buy(previous, raw_verdict, result_obj.summary)
+        verdict, summary = apply_entry_rules(verdict, summary, result_obj.entry_checks, buy_streak)
         if verdict != raw_verdict:
             log.info("%s: %s", result_obj.symbol, summary)
         result_obj.verdict = verdict

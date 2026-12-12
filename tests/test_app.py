@@ -5,6 +5,7 @@ import time
 from datetime import datetime, timedelta
 
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
 # Ensure offscreen before importing widgets that may touch Qt state.
@@ -562,6 +563,114 @@ def test_details_dialog_followup_hint_clears_on_focus(qapp):
     dlg.symbol_box.setFocus()
     qapp.processEvents()
     assert dlg.followup_input.placeholderText() == hint
+    dlg.close()
+
+
+def test_details_dialog_shows_entry_conditions(qapp):
+    cfg = {
+        "symbols": ["QQI.TO"],
+        "last_results": {
+            "QQI.TO": {
+                "verdict": "WAIT",
+                "summary": "waiting",
+                "entry_checks": {"passed": False, "lines": ["^VIX: 28.40 outside 20.00-26.00"]},
+            }
+        },
+    }
+    dlg = app_mod.DetailsDialog(cfg)
+    text = dlg.summary_box.toPlainText()
+    assert "Entry conditions: not met" in text
+    assert "^VIX: 28.40 outside 20.00-26.00" in text
+    dlg.close()
+
+
+def test_details_dialog_shows_pending_entry_rules(qapp):
+    cfg = {
+        "symbols": ["QQI.TO"],
+        "last_results": {"QQI.TO": {"verdict": "WAIT", "summary": "waiting"}},
+        "entry_rules": {"QQI.TO": [{"type": "ai_verdict", "value": "BUY"}]},
+    }
+    dlg = app_mod.DetailsDialog(cfg)
+    text = dlg.summary_box.toPlainText()
+    assert "Entry conditions: pending next check" in text
+    assert "AI verdict is BUY" in text
+    dlg.close()
+
+
+def test_details_dialog_shows_entry_exit_signal(qapp):
+    cfg = {
+        "symbols": ["QQI.TO"],
+        "last_results": {
+            "QQI.TO": {
+                "verdict": "SELL",
+                "summary": "exit",
+                "entry_checks": {"passed": False, "sell": True, "lines": ["QQQ ... (SELL after 20d)"]},
+            }
+        },
+    }
+    dlg = app_mod.DetailsDialog(cfg)
+    assert "Entry conditions: exit signal" in dlg.summary_box.toPlainText()
+    dlg.close()
+
+
+def test_entry_rule_dialog_sma_roundtrip(qapp):
+    dlg = app_mod.EntryRuleDialog("QQI.TO")
+    dlg.type_box.setCurrentIndex(dlg.type_box.findData("below_sma"))
+    dlg.symbol_edit.setText("qqq")
+    dlg.min_days.setValue(10)
+    dlg.max_days.setValue(20)
+    dlg.on_expiry.setChecked(True)
+    assert dlg.result_rule() == {
+        "type": "below_sma",
+        "enabled": True,
+        "symbol": "QQQ",
+        "period": 200,
+        "min_days": 10,
+        "max_days": 20,
+        "on_expiry": "sell",
+    }
+    dlg.close()
+
+
+def test_entry_rule_dialog_ai_condition_has_no_symbol(qapp):
+    dlg = app_mod.EntryRuleDialog("QQI.TO")
+    dlg.type_box.setCurrentIndex(dlg.type_box.findData("ai_verdict"))
+    assert dlg.result_rule() == {"type": "ai_verdict", "enabled": True, "value": "BUY"}
+    dlg.close()
+
+
+def test_entry_rules_dialog_toggles_and_removes(qapp):
+    rules = [
+        {"type": "ai_verdict", "value": "BUY", "enabled": True},
+        {"symbol": "QQQ", "type": "below_sma", "period": 200, "min_days": 10, "max_days": 20},
+    ]
+    dlg = app_mod.EntryRulesDialog("QQI.TO", rules)
+    assert dlg.table.rowCount() == 2
+    dlg.table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+    assert dlg.result_rules()[0]["enabled"] is False
+    dlg.table.selectRow(1)
+    dlg.remove_rule()
+    assert len(dlg.result_rules()) == 1
+    dlg.close()
+
+
+def test_details_dialog_edit_entry_rules_saves(monkeypatch, qapp):
+    cfg = {"symbols": ["QQI.TO"], "last_results": {}}
+    dlg = app_mod.DetailsDialog(cfg)
+
+    class _FakeRulesDialog:
+        def __init__(self, symbol, rules, parent):
+            pass
+
+        def exec(self):
+            return app_mod.QDialog.DialogCode.Accepted
+
+        def result_rules(self):
+            return [{"type": "ai_verdict", "value": "BUY", "enabled": True}]
+
+    monkeypatch.setattr(app_mod, "EntryRulesDialog", _FakeRulesDialog)
+    dlg._edit_entry_rules("QQI.TO")
+    assert cfg["entry_rules"]["QQI.TO"] == [{"type": "ai_verdict", "value": "BUY", "enabled": True}]
     dlg.close()
 
 

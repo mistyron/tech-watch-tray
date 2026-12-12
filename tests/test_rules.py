@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
-from tech_watch.rules import confirm_buy, startup_check
+from tech_watch.rules import apply_entry_rules, confirm_buy, startup_check
 
 
 def test_confirm_buy_requires_three_consecutive_signals():
@@ -69,3 +69,36 @@ def test_startup_check_empty_watchlist_waits_full_interval():
 def test_startup_check_tolerates_bad_interval():
     now = datetime(2024, 5, 6, 12, tzinfo=timezone.utc)
     assert startup_check(_cfg(hours="bad", symbols=()), {}, now) == (False, 24.0)
+
+
+def test_apply_entry_rules_composes_verdict_from_conditions():
+    failed = {"passed": False, "lines": ["^VIX: 28.40 outside 20.00-26.00"]}
+    verdict, summary = apply_entry_rules("BUY", "trend ok", failed)
+    assert verdict == "WAIT"
+    assert "Entry conditions not met" in summary
+    assert "^VIX" in summary
+    assert summary.endswith("trend ok")
+
+    passed = {"passed": True, "lines": ["AI verdict BUY"]}
+    assert apply_entry_rules("WAIT", "ai wait", passed) == (
+        "BUY",
+        "Entry conditions met - AI verdict BUY. ai wait",
+    )
+    assert apply_entry_rules("BUY", "trend ok", passed) == ("BUY", "trend ok")
+    assert apply_entry_rules("WAIT", "BUY signal 1/3 — waiting for confirmation.", passed, 1) == (
+        "WAIT",
+        "BUY signal 1/3 — waiting for confirmation.",
+    )
+    verdict, summary = apply_entry_rules("SELL", "ai exit", failed)
+    assert verdict == "WAIT"
+    assert "Entry conditions not met" in summary
+    assert apply_entry_rules("ERROR", "boom", passed) == ("ERROR", "boom")
+    assert apply_entry_rules("BUY", "trend ok", None) == ("BUY", "trend ok")
+
+
+def test_apply_entry_rules_sell_overrides_buy():
+    checks = {"passed": False, "sell": True, "lines": ["QQQ: 90.00 below SMA200 99.55 for 21d (SELL after 20d)"]}
+    verdict, summary = apply_entry_rules("BUY", "trend ok", checks)
+    assert verdict == "SELL"
+    assert "Exit condition met" in summary
+    assert "SELL after 20d" in summary

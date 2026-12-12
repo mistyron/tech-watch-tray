@@ -31,6 +31,7 @@ class AnalysisResult:
     error: str = ""
     checked_at: str = ""
     add_capital: dict[str, Any] | None = None
+    entry_checks: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -42,6 +43,7 @@ class AnalysisResult:
             "error": self.error,
             "checked_at": self.checked_at,
             "add_capital": self.add_capital,
+            "entry_checks": self.entry_checks,
         }
 
 
