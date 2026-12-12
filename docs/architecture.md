@@ -10,7 +10,8 @@ flowchart TB
     UI["app.py — PyQt6 tray process<br/>tray menu · QTimer scheduler · dialogs<br/>TerminalPanel (live logs)"]
     WORK["Worker threads<br/>AnalysisWorker · ScreenerWorker · FollowupWorker"]
     AI["gemini.py<br/>render prompt · run ai.command<br/>parse VERDICT / SUMMARY"]
-    RULES["rules.py<br/>BUY confirmation · startup due"]
+    RULES["rules.py<br/>BUY confirmation · entry rules · startup due"]
+    ENTRY["entry_rules.py<br/>per-security conditions"]
     AUTH["agy_auth.py<br/>auth-error detection"]
     FB["Fallback chain<br/>agy models → Ollama + live snapshot"]
     SCR["screener.py<br/>TSX list → yfinance history<br/>SMA/EMA/RSI/MACD score<br/>add-capital gate"]
@@ -27,7 +28,7 @@ flowchart TB
 
     class UI ui
     class WORK worker
-    class AI,RULES,AUTH,SCR core
+    class AI,RULES,AUTH,SCR,ENTRY core
     class FB fallback
     class AIEXT,DATAEXT external
     class STATE state
@@ -38,12 +39,14 @@ flowchart TB
     UI --> STATE
     WORK --> AI
     WORK -->|checks + add-capital gate| SCR
+    WORK -->|entry checks| ENTRY
     AI --> AUTH
     AI --> FB
     AI --> AIEXT
     FB --> AIEXT
     FB --> DATAEXT
     SCR --> DATAEXT
+    ENTRY -->|daily closes| DATAEXT
 
     AIEXT -.->|response| AI
     DATAEXT -.->|market data| FB
@@ -60,7 +63,8 @@ Solid arrows are requests; dashed arrows are responses.
 - **app.py — PyQt6 tray process**: all UI (tray icon/menu, dialogs, TerminalPanel) plus scheduling and result display.
 - **Worker threads**: run AI checks, follow-up questions, the add-capital gate, and screener scans off the GUI thread; they have no UI and report back via Qt signals.
 - **gemini.py**: builds prompts, runs the configured AI command, parses `VERDICT`/`SUMMARY`, and answers follow-up questions about a stored response.
-- **rules.py**: pure workflow rules: the three-BUY confirmation streak and the startup due-time / next-interval decision.
+- **rules.py**: pure workflow rules: the three-BUY confirmation streak, composing the verdict from per-security conditions, and the startup due-time / next-interval decision.
+- **entry_rules.py**: evaluates configured per-security conditions (AI verdict, SMA streaks, close ranges) from daily closes; every enabled rule must pass for a BUY, and an expired `sell` window forces SELL.
 - **agy_auth.py**: detects auth errors so the app can report or recover from them.
 - **Fallback chain**: tries other `agy` models, then a local Ollama model using live data. The local fallback reports `WAIT` instead of `BUY` when the snapshot price is below the 50-day SMA.
 - **screener.py**: builds the TSX universe, downloads price history, and scores technicals.
@@ -96,6 +100,12 @@ Solid arrows are requests; dashed arrows are responses.
    block the AI result. If Yahoo has moved a symbol to a new ticker, the
    download prefers a candidate with enough bars and otherwise follows Yahoo's
    `prevTicker` link to the new symbol.
+6. When a symbol has `entry_rules`, the worker downloads each referenced
+   symbol's daily closes once per check run and evaluates the enabled
+   conditions, including an optional AI-verdict condition. A BUY is shown only
+   when every condition passes; a window configured with `on_expiry: "sell"`
+   turns into SELL after its upper bound. Results are stored as `entry_checks`
+   in `last_results`, and conditions are edited from the Overview context menu.
 
 The **Security details → AI response** tab keeps the stored response and a per-symbol follow-up conversation. Sending a question starts a short-lived `FollowupWorker`, which calls `ask_followup()` with the prior response and conversation, runs the same configured `ai.command`, and appends the answer to the dialog. Quota/refusal/timeout failures try the other `agy` models, then the local Ollama fallback with a live snapshot; the conversation lives only in the open dialog.
 

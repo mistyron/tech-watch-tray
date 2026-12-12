@@ -7,6 +7,7 @@ A small Linux tray application for KDE/Plasma that monitors stock/security techn
 - Runs in the system tray (`QSystemTrayIcon` / Plasma tray).
 - Tracks a configurable list of securities (default: `XIC.TO`).
 - Checks **all configured securities automatically every 24 hours** (configurable) while running, and also supports manual “Check all now”. On startup it checks anything due, or schedules the next auto-check for the remaining interval.
+- Supports **cross-asset entry conditions** per security (for example: QQQ below its 200-day SMA for 2–4 weeks and VIX back in 20–26 before a BUY is surfaced).
 - Parses a simple `VERDICT`/`SUMMARY` from the response.
 - Shows a desktop notification when a verdict matches your alert set (default: `BUY`).
 - Runs a deterministic add-capital check on the same daily bars: `ADD` only when the long-term trend is intact, RSI is constructive, MACD is positive, price is at or above SMA20, and no falling-knife flags are present (weak/oversold RSI, consecutive down closes, sharp drop from the 20-day high). The latest price and signal are shown in the **Add capital** tab, each row has its own check button, and an ADD notifies at most once per symbol per day.
@@ -63,7 +64,18 @@ Important config fields:
   - `VERDICT: BUY|WAIT|HOLD|SELL`
   - `SUMMARY: <one short sentence>`
 - `notify_on`: verdicts that trigger notifications (default: `["BUY"]`).
-- `last_results`: cached latest result per symbol (written automatically); includes the `add_capital` technical gate result.
+- `entry_rules`: optional per-security conditions (ANDed) that decide the verdict. A BUY is shown only when every enabled condition passes; a window that expires with `on_expiry: "sell"` forces SELL, and an enabled `ai_verdict` condition yields SELL when the AI says SELL. Rules are evaluated from daily closes; `symbol` defaults to the watched security:
+  ```json
+  "entry_rules": {
+    "QQI.TO": [
+      {"type": "ai_verdict", "value": "BUY"},
+      {"symbol": "QQQ", "type": "below_sma", "period": 200, "min_days": 10, "max_days": 20, "on_expiry": "sell"},
+      {"symbol": "^VIX", "type": "close_range", "min": 20, "max": 26}
+    ]
+  }
+  ```
+  Types: `ai_verdict` (`value`, default `BUY`), `below_sma` / `above_sma` (`period`, `min_days`, `max_days`; 0 = no upper limit) and `close_range` (`min`, `max`). Set `enabled: false` to keep a rule but skip it. Edit them from the Overview tab: right-click a security and choose **Entry conditions...**. Add `SELL` to `notify_on` to be notified about exit signals.
+- `last_results`: cached latest result per symbol (written automatically); includes the `add_capital` technical gate result and `entry_checks`.
 
 ## Troubleshooting
 
