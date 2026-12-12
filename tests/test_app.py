@@ -615,6 +615,42 @@ def test_details_dialog_overview_double_click_opens_symbol(qapp):
     dlg.close()
 
 
+def test_details_dialog_selection_syncs_across_tabs(qapp):
+    dlg = app_mod.DetailsDialog({"symbols": ["A.TO", "B.TO"], "last_results": {}})
+    dlg.overview_table.selectRow(1)
+    assert dlg.symbol_box.currentText() == "B.TO"
+    assert dlg.add_table.currentRow() == 1
+
+    dlg.tabs.setCurrentIndex(1)
+    dlg.add_table.selectRow(0)
+    assert dlg.symbol_box.currentText() == "A.TO"
+    assert dlg.overview_table.currentRow() == 0
+
+    dlg.symbol_box.setCurrentText("B.TO")
+    assert dlg.overview_table.currentRow() == 1
+    assert dlg.add_table.currentRow() == 1
+    dlg.close()
+
+
+def test_details_dialog_selection_survives_tab_switch(qapp):
+    dlg = app_mod.DetailsDialog({"symbols": ["A.TO", "B.TO"], "last_results": {}})
+    dlg.show()
+    qapp.processEvents()
+    # A config refresh rebuilds the table rows, which used to leave stale
+    # focus on the first check button and reset the selection on tab show.
+    dlg.update_data({"symbols": ["A.TO", "B.TO", "C.TO"], "last_results": {}})
+
+    dlg.tabs.setCurrentIndex(2)
+    dlg.symbol_box.setCurrentText("C.TO")
+    dlg.tabs.setCurrentIndex(0)
+    qapp.processEvents()
+
+    assert dlg.symbol_box.currentText() == "C.TO"
+    assert dlg.overview_table.currentRow() == 2
+    assert dlg.add_table.currentRow() == 2
+    dlg.close()
+
+
 def test_details_dialog_summary_column_sized_to_contents(qapp):
     dlg = app_mod.DetailsDialog({"symbols": ["A.TO"], "last_results": {}})
     header = dlg.overview_table.horizontalHeader()

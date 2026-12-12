@@ -729,6 +729,15 @@ class DetailsDialog(QDialog):
         symbol_layout.addWidget(self.detail_tabs)
         self.tabs.addTab(symbol_page, "Security details")
 
+        # Keep the selected security in sync across both tables and the details combo.
+        self._syncing_selection = False
+        self.overview_table.itemSelectionChanged.connect(
+            lambda: self._on_table_selection_changed(self.overview_table)
+        )
+        self.add_table.itemSelectionChanged.connect(
+            lambda: self._on_table_selection_changed(self.add_table)
+        )
+
         # Show app DEBUG records in the logs tab without enabling third-party DEBUG noise.
         logging.getLogger("tech_watch").setLevel(logging.DEBUG)
         levels = None
@@ -1166,6 +1175,8 @@ class DetailsDialog(QDialog):
                     check_btn.setIcon(self._check_icon)
                     check_btn.setIconSize(QSize(16, 16))
                     check_btn.setFlat(True)
+                    # Focusable cell widgets get focus on tab show and reselect row 0.
+                    check_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                     check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                     check_btn.clicked.connect(lambda _checked=False, s=symbol: self._check_symbol(s))
                     self.overview_table.setCellWidget(row, 0, check_btn)
@@ -1278,6 +1289,8 @@ class DetailsDialog(QDialog):
                     check_btn.setIcon(self._check_icon)
                     check_btn.setIconSize(QSize(16, 16))
                     check_btn.setFlat(True)
+                    # Focusable cell widgets get focus on tab show and reselect row 0.
+                    check_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                     check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                     check_btn.clicked.connect(lambda _checked=False, s=symbol: self._check_symbol(s))
                     table.setCellWidget(row, 0, check_btn)
@@ -1343,11 +1356,40 @@ class DetailsDialog(QDialog):
             self.symbol_box.setCurrentText(symbol)
             self.tabs.setCurrentIndex(2)
 
+    def _selected_symbol(self, table: QTableWidget) -> str:
+        row = table.currentRow()
+        item = table.item(row, 1) if row >= 0 else None
+        return item.text().strip().upper() if item is not None else ""
+
+    def _on_table_selection_changed(self, table: QTableWidget) -> None:
+        if self._syncing_selection:
+            return
+        symbol = self._selected_symbol(table)
+        if symbol:
+            self.symbol_box.setCurrentText(symbol)
+
+    def _select_symbol_rows(self, symbol: str) -> None:
+        if not symbol or self._syncing_selection:
+            return
+        self._syncing_selection = True
+        try:
+            for table in (self.overview_table, self.add_table):
+                if self._selected_symbol(table) == symbol:
+                    continue
+                for row in range(table.rowCount()):
+                    item = table.item(row, 1)
+                    if item is not None and item.text().strip().upper() == symbol:
+                        table.selectRow(row)
+                        break
+        finally:
+            self._syncing_selection = False
+
     def _load_symbol(self, symbol: str) -> None:
         symbol = (symbol or "").strip().upper()
         if symbol != self._current_symbol:
             self._current_symbol = symbol
             self._render_followups()
+        self._select_symbol_rows(symbol)
         results = self.cfg.get("last_results") if isinstance(self.cfg.get("last_results"), dict) else {}
         data = results.get(symbol) or {}
         if not data:
